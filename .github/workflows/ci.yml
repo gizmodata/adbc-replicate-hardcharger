@@ -209,7 +209,7 @@ jobs:
     # else, including the release gate, missing secrets are a failure.
     if: github.event_name != 'pull_request'
     needs: driver
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-latest  # The driver job supplies an x86_64 wheel.
     permissions:
       contents: read
       packages: read
@@ -232,6 +232,10 @@ jobs:
           path: driver
       - run: pip install -e ".[dev]" driver/adbc_driver_hardcharger-*.whl
       - run: pytest tests/integration -m snowflake -v
+      - name: Stream from Hardcharger using the scoped Snowflake CI writer
+        env:
+          ADBC_REPLICATE_HARDCHARGER_TEST_SNOWFLAKE_USER: ADBC_REPLICATE_CI
+        run: pytest tests/integration -m snowflake_target -v
 
   docker:
     # Build the image and run a real PostgreSQL → Hardcharger replication with it.

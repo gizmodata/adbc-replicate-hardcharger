@@ -11,44 +11,22 @@ Views and time-travel snapshots need objects the test user could create, so they
 by the unit tests (view translation) and by the shared-database refusal below.
 """
 
-import os
-
 import pytest
-from conftest import make_config, query, run
+from conftest import make_config, query, run, snowflake_test_options
 
 from adbc_replicate_hardcharger.engine import EXIT_OK
 from adbc_replicate_hardcharger.planner import PlanError
 
 pytestmark = pytest.mark.snowflake
 
-ACCOUNT = os.getenv("ADBC_REPLICATE_HARDCHARGER_TEST_SNOWFLAKE_ACCOUNT")
-PRIVATE_KEY = os.getenv("ADBC_REPLICATE_HARDCHARGER_TEST_SNOWFLAKE_PRIVATE_KEY")
-PASSPHRASE = os.getenv("ADBC_REPLICATE_HARDCHARGER_TEST_SNOWFLAKE_PRIVATE_KEY_PASSPHRASE")
-USER = os.getenv("ADBC_REPLICATE_HARDCHARGER_TEST_SNOWFLAKE_USER", "ADBC_REPLICATE_CI")
-ROLE = os.getenv("ADBC_REPLICATE_HARDCHARGER_TEST_SNOWFLAKE_ROLE")
-WAREHOUSE = os.getenv("ADBC_REPLICATE_HARDCHARGER_TEST_SNOWFLAKE_WAREHOUSE", "SNOWFLAKE_LEARNING_WH")
 CATALOG = "SNOWFLAKE_SAMPLE_DATA"
 SMALL_TABLES = ["NATION", "REGION", "SUPPLIER", "CUSTOMER"]
-
-
-def snowflake_options() -> dict:
-    if not ACCOUNT or not PRIVATE_KEY:
-        pytest.fail("ADBC_REPLICATE_HARDCHARGER_TEST_SNOWFLAKE_ACCOUNT / _PRIVATE_KEY are not set", pytrace=False)
-    options = {"username": USER, "adbc.snowflake.sql.account": ACCOUNT,
-               "adbc.snowflake.sql.warehouse": WAREHOUSE, "adbc.snowflake.sql.db": CATALOG,
-               "adbc.snowflake.sql.auth_type": "auth_jwt",
-               "adbc.snowflake.sql.client_option.jwt_private_key_pkcs8_value": PRIVATE_KEY}
-    if PASSPHRASE:
-        options["adbc.snowflake.sql.client_option.jwt_private_key_pkcs8_password"] = PASSPHRASE
-    if ROLE:
-        options["adbc.snowflake.sql.role"] = ROLE
-    return options
 
 
 @pytest.fixture(scope="module")
 def snowflake():
     import adbc_driver_snowflake.dbapi as sf
-    conn = sf.connect(db_kwargs=snowflake_options(), autocommit=True)
+    conn = sf.connect(db_kwargs=snowflake_test_options(catalog=CATALOG), autocommit=True)
     yield conn
     conn.close()
 
@@ -58,7 +36,7 @@ def config(prefix, tables=SMALL_TABLES, consistency="none", **extra):
     columns = [{"tables": ["TPCH_SF1.CUSTOMER"], "exclude": ["C_COMMENT"], "mask": {"C_PHONE": "hash"}}] \
         if "CUSTOMER" in tables else []
     return make_config(
-        prefix=prefix, source={"type": "snowflake", "consistency": consistency, "options": snowflake_options()},
+        prefix=prefix, source={"type": "snowflake", "consistency": consistency, "options": snowflake_test_options(catalog=CATALOG)},
         objects=[{"catalog": CATALOG, "db_schemas": ["TPCH_SF1"], "tables": tables, "target_db_schema": f"{prefix}_s"}],
         columns=columns, **extra)
 

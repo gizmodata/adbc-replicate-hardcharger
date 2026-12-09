@@ -13,8 +13,11 @@ from contextlib import nullcontext
 
 import pyarrow as pa
 
+from ..arrowutil import transform
 from ..config import HardchargerTarget as HardchargerConfig
 from ..sources.base import quote_ident
+from ..state import StateStore
+from .base import DuplicateKeyError
 
 # Network failures while a result streams in from the source (the source driver's message is
 # wrapped in the target's ingest error). Snowflake hands results over as chunk downloads from
@@ -53,16 +56,17 @@ QUERY_TIMEOUT_OPTION = ("hardcharger.setting.query_timeout", "adbc.hardcharger.s
                         "adbc.hardcharger.setting.hardcharger.query_timeout")
 
 
-class DuplicateKeyError(Exception):
-    """An incremental merge key isn't unique in the rows being merged."""
-
-
 class TargetCatalogError(Exception):
     """The configured target catalog doesn't exist on the server."""
 
 
 class HardchargerTarget:
     dialect = "duckdb"
+    prepare_reader = staticmethod(transform)
+    is_transient = staticmethod(is_transient)
+
+    def state_store(self, conn, db_schema: str) -> StateStore:
+        return StateStore(target=self, conn=conn, db_schema=db_schema)
 
     def __init__(self, config: HardchargerConfig) -> None:
         self.config = config

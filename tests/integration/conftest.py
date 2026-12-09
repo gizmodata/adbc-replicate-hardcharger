@@ -245,3 +245,23 @@ def run(config, **options):
     summary = Replicator(config=config, reporter=Reporter(fmt="text", stream=out),
                          options=RunOptions(**options)).run()
     return summary, out.getvalue()
+
+
+def snowflake_test_options(*, catalog: str, role: str | None = None) -> dict:
+    account = os.getenv("ADBC_REPLICATE_HARDCHARGER_TEST_SNOWFLAKE_ACCOUNT")
+    private_key = os.getenv("ADBC_REPLICATE_HARDCHARGER_TEST_SNOWFLAKE_PRIVATE_KEY")
+    passphrase = os.getenv("ADBC_REPLICATE_HARDCHARGER_TEST_SNOWFLAKE_PRIVATE_KEY_PASSPHRASE")
+    user = os.getenv("ADBC_REPLICATE_HARDCHARGER_TEST_SNOWFLAKE_USER", "ADBC_REPLICATE_CI")
+    warehouse = os.getenv("ADBC_REPLICATE_HARDCHARGER_TEST_SNOWFLAKE_WAREHOUSE", "SNOWFLAKE_LEARNING_WH")
+    if not account or not private_key:
+        pytest.fail("ADBC_REPLICATE_HARDCHARGER_TEST_SNOWFLAKE_ACCOUNT / _PRIVATE_KEY are not set", pytrace=False)
+    options = {"username": user, "adbc.snowflake.sql.account": account,
+               "adbc.snowflake.sql.warehouse": warehouse, "adbc.snowflake.sql.db": catalog,
+               "adbc.snowflake.sql.auth_type": "auth_jwt",
+               "adbc.snowflake.sql.client_option.jwt_private_key_pkcs8_value": private_key}
+    if passphrase:
+        options["adbc.snowflake.sql.client_option.jwt_private_key_pkcs8_password"] = passphrase
+    role = role or os.getenv("ADBC_REPLICATE_HARDCHARGER_TEST_SNOWFLAKE_ROLE")
+    if role:
+        options["adbc.snowflake.sql.role"] = role
+    return options

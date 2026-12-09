@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from functools import partial
 
 from . import __version__
-from .arrowutil import coalesce, counting, transform
+from .arrowutil import coalesce, counting
 from .config import ReplicationConfig
 from .events import Reporter, fmt_rows, fmt_seconds
 from .matching import TablePatternSet
@@ -25,7 +25,7 @@ from .planner import PlanError, build_plan
 from .sources import make_source
 from .state import StateStore, column_signature
 from .targets import make_target
-from .targets.hardcharger import DuplicateKeyError, is_transient
+from .targets.base import DuplicateKeyError, Target
 from .views import ViewTranslationError, create_view_sql, load_override, translate_view
 
 EXIT_OK = 0
@@ -72,7 +72,7 @@ class Replicator:
         self.reporter = reporter or Reporter()
         self.options = options or RunOptions()
         self.source = make_source(config=config.source)
-        self.target = make_target(config=config.target)
+        self.target: Target = make_target(config=config.target)
         self._local = threading.local()
         self._stop = threading.Event()
         self._worker_connections: list = []
@@ -281,7 +281,8 @@ class Replicator:
             try:
                 return load()
             except Exception as e:
-                if attempt == retries or not is_transient(error=e) or self._stop.is_set() or self.interrupted:
+                if (attempt == retries or not self.target.is_transient(error=e)
+                        or self._stop.is_set() or self.interrupted):
                     raise
                 with suppress(Exception):
                     tconn.rollback()
@@ -398,8 +399,9 @@ class Replicator:
             self.source.prepare_cursor(cursor=cur)
             cur.execute(operation=sql)
             reader = cur.fetch_record_batch()
-            reader = transform(reader=reader, names=[c.target_name for c in task.columns],
-                               casts=self.source.arrow_casts(task=task, schema=reader.schema))
+            reader = self.target.prepare_reader(
+                reader=reader, names=[c.target_name for c in task.columns],
+                casts=self.source.arrow_casts(task=task, schema=reader.schema))
             reader = coalesce(reader=reader, max_rows=self.config.ingest.batch_rows,
                               max_bytes=self.config.ingest.batch_bytes)
             reader = counting(reader=reader, on_batch=progress)
@@ -679,7 +681,7 @@ class Replicator:
         refresh_mode = "full" if self.options.full_refresh else self.config.refresh.mode
         target_conn = self.target.connect()
         try:
-            store = StateStore(target=self.target, conn=target_conn, db_schema=self.config.state.db_schema)
+            store = self.target.state_store(conn=target_conn, db_schema=self.config.state.db_schema)
             store.ensure()
             store.start_run(run_id=run_id, replication=self.config.name, tool_version=__version__,
                             refresh_mode=refresh_mode, row_limit=self.options.row_limit)
