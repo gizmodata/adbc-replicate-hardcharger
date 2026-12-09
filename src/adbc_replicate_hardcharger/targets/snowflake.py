@@ -13,23 +13,23 @@ from ..sources.base import quote_ident
 def _column_type(field: pa.Field) -> str:
     dtype = field.type
     types = pa.types
-    if types.is_integer(dtype):
+    if types.is_integer(t=dtype):
         return "NUMBER(38,0)"
-    if types.is_decimal(dtype) and dtype.precision <= 38 and 0 <= dtype.scale <= min(37, dtype.precision):
+    if types.is_decimal(t=dtype) and dtype.precision <= 38 and 0 <= dtype.scale <= min(37, dtype.precision):
         return f"NUMBER({dtype.precision},{dtype.scale})"
-    if types.is_float32(dtype) or types.is_float64(dtype):
+    if types.is_float32(t=dtype) or types.is_float64(t=dtype):
         return "FLOAT"
-    if types.is_boolean(dtype):
+    if types.is_boolean(t=dtype):
         return "BOOLEAN"
-    if types.is_string(dtype) or types.is_large_string(dtype):
+    if types.is_string(t=dtype) or types.is_large_string(t=dtype):
         return "VARCHAR"
-    if types.is_binary(dtype) or types.is_large_binary(dtype) or types.is_fixed_size_binary(dtype):
+    if types.is_binary(t=dtype) or types.is_large_binary(t=dtype) or types.is_fixed_size_binary(t=dtype):
         return "BINARY"
-    if types.is_date(dtype):
+    if types.is_date(t=dtype):
         return "DATE"
-    if types.is_time(dtype):
+    if types.is_time(t=dtype):
         return "TIME(9)"
-    if types.is_timestamp(dtype):
+    if types.is_timestamp(t=dtype):
         return "TIMESTAMP_TZ(9)" if dtype.tz else "TIMESTAMP_NTZ(9)"
     raise ValueError(f"Cannot stage column {field.name!r} of Arrow type {dtype} in Snowflake.")
 
