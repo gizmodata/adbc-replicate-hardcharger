@@ -44,6 +44,12 @@ It is derived from [adbc-replicate](https://github.com/gizmodata/adbc-replicate)
 replication tool, and carries its history (view translation, masking, change detection, incremental
 loads); this product targets Hardcharger, GizmoData's DuckDB 2.0 server, only.
 
+## Snowflake destinations
+
+Set `target.type` to `snowflake` and supply the database, schema, warehouse and role in the Snowflake ADBC options. Set `views: []` on every object rule. Tables and columns use the configured naming case and are quoted. The configured Connection schema is the default destination and state schema. Set `target_db_schema` on a rule to override the destination or `state.db_schema` to store history separately. Use a dedicated schema and a role with warehouse usage and permission to create tables and stages. Sync state is scoped by replication name. Schedule one run at a time for each replication and give jobs writing to the same schema distinct names.
+
+Loads preserve integers, decimals up to precision 38 and scale 37, floats, booleans, text, binary values, dates, times and timestamps. Zoned timestamps preserve instants. Arrow UUID and JSON use their binary and text storage respectively. Nested types and intervals are rejected. Reserved `ADBC_REPLICATE_` table names hold replication metadata. A repeated merge key triggers a full copy.
+
 ## ✨ Features
 
 - 🔌 **Sources:** Oracle ([adbc-driver-oracle](https://github.com/gizmodata/adbc-driver-oracle) — no Oracle Client needed), PostgreSQL, Snowflake, DuckDB, Hardcharger. **Target:** Hardcharger, loaded in parallel parts over [Chargewire](https://github.com/gizmodata/chargewire).
@@ -706,7 +712,7 @@ objects:
 [Hardcharger](https://github.com/gizmodata/hardcharger) is GizmoData's DuckDB 2.0 server, spoken to over
 the [Chargewire](https://github.com/gizmodata/chargewire) protocol (HTTP) through
 [adbc-driver-hardcharger](https://github.com/gizmodata/hardcharger-adbc). `target.type` is
-`hardcharger`, the default and the only target type:
+`hardcharger`, the default target type:
 
 ```yaml
 target:

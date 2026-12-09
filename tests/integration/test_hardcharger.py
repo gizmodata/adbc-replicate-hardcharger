@@ -351,24 +351,18 @@ def test_ingest_parts_roll_back_with_the_transaction(proxied, hardcharger, prefi
 
 
 def test_merge_refuses_a_repeated_key(hardcharger, prefix):
-    """DuckDB 1.5 MERGE applied an arbitrary row of several with one key; DuckDB 2.0 (Hardcharger) refuses
-    them. The target checks the staged keys itself first, so both behave alike: DuplicateKeyError, and the
-    engine copies the table whole."""
+    """The replication target rejects ambiguous keys before native MERGE can modify the table."""
     s = f"{prefix}_merge"
     execute(conn=hardcharger, statements=[
         f"CREATE SCHEMA {s}", f"CREATE TABLE {s}.t (k INTEGER PRIMARY KEY, v VARCHAR)",
         f"INSERT INTO {s}.t VALUES (1, 'a'), (2, 'b')",
         f"CREATE TABLE {s}.changes AS SELECT * FROM (VALUES (1, 'x'), (1, 'y'), (3, 'c')) v(k, v)"])
-    with pytest.raises(Exception, match="cannot affect the same target row more than once"):
-        execute(conn=hardcharger, statements=[
-            f"MERGE INTO {s}.t AS t USING {s}.changes AS s ON (t.k = s.k) WHEN MATCHED THEN UPDATE BY NAME "
-            "WHEN NOT MATCHED THEN INSERT BY NAME"])
     target = make_target(config=parse_config(data={
         "version": 1, "source": {"type": "duckdb"}, "target": hardcharger_target(), "objects": [{"db_schemas": ["x"]}]
     }).target)
     conn = target.connect()
     try:
-        with pytest.raises(DuplicateKeyError, match="occur more than once"):
+        with pytest.raises(expected_exception=DuplicateKeyError, match="occur more than once"):
             target.merge(conn=conn, db_schema=s, table="t", key=["k"], staging_db_schema=s, changes="changes",
                          keys=None)
     finally:

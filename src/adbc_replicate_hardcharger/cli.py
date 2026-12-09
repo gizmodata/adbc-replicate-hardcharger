@@ -315,11 +315,13 @@ def test_connection(config_path, env_file) -> None:
         started = time.monotonic()
         conn = replicator.target.connect()
         try:
-            version = replicator.target.query(conn=conn, sql="SELECT version()")[0][0]
+            version_sql = "SELECT CURRENT_VERSION()" if config.target.type == "snowflake" else "SELECT version()"
+            version = replicator.target.query(conn=conn, sql=version_sql)[0][0]
         finally:
             conn.close()
+        engine = "Snowflake" if config.target.type == "snowflake" else "DuckDB"
         click.echo(f"✅ Target ({config.target.type}): connected in {fmt_seconds(time.monotonic() - started)}; "
-                   f"catalog {replicator.target.catalog}, DuckDB {version}")
+                   f"catalog {replicator.target.catalog}, {engine} {version}")
     except Exception as e:
         ok = False
         click.echo(f"❌ Target ({config.target.type}): {type(e).__name__}: {e}")

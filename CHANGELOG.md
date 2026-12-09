@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Copy tables to Snowflake with a full refresh, keyed incremental merge or append. The runner stages Arrow data before replacing a table and records sync state in Snowflake.
+
 ## [2.4.0] - 2026-11-20
 
 ### Changed

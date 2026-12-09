@@ -47,12 +47,65 @@ def test_scalar_values_and_nulls(destination):
         ("Bool", pa.bool_(), False),
         ("Text", pa.string(), "Mixed Case ✓"),
         ("Bytes", pa.binary(), b"\x00\xff"),
+        ("Uuid", pa.uuid(), bytes(range(16))),
+        ("Json", pa.json_(), '{"label":"mixed"}'),
         ("Date", pa.date32(), dt.date(year=1969, month=12, day=31)),
         ("Time", pa.time64(unit="us"), dt.time(hour=23, minute=59, second=59, microsecond=987654)),
         ("Wall", pa.timestamp(unit="us"), dt.datetime(year=1976, month=6, day=1, microsecond=123456)),
         ("Instant", pa.timestamp(unit="us", tz="UTC"), dt.datetime(year=1976, month=6, day=1, tzinfo=dt.UTC)),
     ]
     data = pa.table(data={name: pa.array(obj=[value, None], type=dtype) for name, dtype, value in fields})
-    with staged_table(conn=destination, reader=data.to_reader()) as table:
+    from adbc_replicate_hardcharger.targets.snowflake import SnowflakeTarget
+    stream = SnowflakeTarget.prepare_reader(reader=data.to_reader(), names=data.schema.names)
+    with staged_table(conn=destination, reader=stream) as table:
         rows = query(conn=destination, sql=f'SELECT * FROM {table} ORDER BY "Integer" NULLS LAST')
         assert rows == [tuple(value for _, _, value in fields), (None,) * len(fields)]
+
+
+def test_full_copy_then_incremental_merge(hardcharger, destination):
+    import hashlib
+    import uuid
+
+    from conftest import HARDCHARGER_PASSWORD, HARDCHARGER_URI, HARDCHARGER_USERNAME, execute
+
+    from adbc_replicate_hardcharger.config import parse_config
+    from adbc_replicate_hardcharger.engine import Replicator
+
+    source_schema = "hc_" + uuid.uuid4().hex
+    table = "HC_PROOF_" + uuid.uuid4().hex.upper()
+    schema = "HARDCHARGER_OUT"
+    options = snowflake_test_options(catalog="GIZMODATA_REPLICATION_TEST", role="GIZMODATA_REPLICATION_CI_WRITER")
+    options["adbc.snowflake.sql.schema"] = schema
+    config = parse_config(data={
+        "version": 1, "name": table, "source": {"type": "hardcharger", "uri": HARDCHARGER_URI,
+                                                "username": HARDCHARGER_USERNAME, "password": HARDCHARGER_PASSWORD},
+        "target": {"type": "snowflake", "options": options},
+        "objects": [{"db_schemas": [source_schema], "tables": [table], "views": [], "target_db_schema": schema}],
+        "naming": {"case": "preserve"}, "state": {"db_schema": schema},
+        "refresh": {"mode": "incremental", "keys": {f"{source_schema}.{table}": ["id"]},
+                    "watermark_column": "stamp", "watermark_lookback_minutes": 0, "merge_max_fraction": 1.0,
+                    "detect_deletes": True},
+    })
+    source = f'"{source_schema}"."{table}"'
+    target = f'"{schema}"."{table}"'
+    execute(conn=hardcharger, statements=[f'CREATE SCHEMA "{source_schema}"'])
+    try:
+        execute(conn=hardcharger, statements=[f"CREATE TABLE {source} (id INTEGER, amount INTEGER, stamp TIMESTAMP)",
+                                              f"INSERT INTO {source} VALUES (1, 10, '2026-01-01'), (2, 20, '2026-01-01')"])
+        first = Replicator(config=config).run()
+        assert first.exit_code == 0 and first.stats["tables_copied"] == 1, first
+        aggregate = 'SELECT COUNT(*), SUM("amount") FROM '
+        assert query(conn=destination, sql=aggregate + target) == query(conn=hardcharger, sql=aggregate + source)
+        execute(conn=hardcharger, statements=[f"DELETE FROM {source} WHERE id = 2",
+                                              f"UPDATE {source} SET amount = 14, stamp = '2026-01-02' WHERE id = 1",
+                                              f"INSERT INTO {source} VALUES (3, 28, '2026-01-02')"])
+        second = Replicator(config=config).run()
+        assert second.exit_code == 0 and second.stats["tables_merged"] == 1, second
+        assert query(conn=destination, sql=aggregate + target) == query(conn=hardcharger, sql=aggregate + source)
+        assert query(conn=destination, sql=f'SELECT "id", "amount" FROM {target} ORDER BY "id"') == [(1, 14), (3, 28)]
+    finally:
+        state_prefix = "ADBC_REPLICATE_" + hashlib.sha256(table.encode()).hexdigest()[:16].upper()
+        state_tables = [f'"{schema}".{state_prefix}_{name}' for name in
+                        ("TABLE_STATE", "VIEW_STATE", "RUN_LOG", "RUN_OBJECTS")]
+        execute(conn=destination, statements=[f"DROP TABLE IF EXISTS {name}" for name in [target, *state_tables]])
+        execute(conn=hardcharger, statements=[f'DROP SCHEMA "{source_schema}" CASCADE'])

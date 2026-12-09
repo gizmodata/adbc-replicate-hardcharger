@@ -341,16 +341,16 @@ class Replicator:
         (rows were deleted, or a key isn't unique), the merge is rolled back and None returned, so
         the caller copies the table whole."""
         staging = self.config.state.db_schema
-        suffix = hashlib.sha256("|".join(task.target_key).encode()).hexdigest()[:8]
+        suffix = uuid.uuid4().hex
         changes, keys = f"_changes_{suffix}", f"_keys_{suffix}"
         self._load(task=task, sql=self.source.select_sql(task=task, where=where), sconn=sconn, tconn=tconn,
-                   db_schema=staging, table=changes)
+                   db_schema=staging, table=changes, staging=True)
         detect_deletes = self.config.refresh.detect_deletes and bool(task.incremental_key)
         if detect_deletes:
             key_task = dataclasses.replace(task, columns=[c for c in task.columns
                                                           if c.target_name in task.incremental_key])
             self._load(task=key_task, sql=self.source.select_sql(task=key_task), sconn=sconn, tconn=tconn,
-                       db_schema=staging, table=keys, quiet=True)
+                       db_schema=staging, table=keys, quiet=True, staging=True)
         try:
             if not task.incremental_key:
                 merged, deleted = self.target.append(conn=tconn, db_schema=task.target_db_schema,
@@ -380,7 +380,8 @@ class Replicator:
         tconn.commit()
         return merged, deleted, int(row_count)
 
-    def _load(self, task: TableTask, sql: str, sconn, tconn, db_schema: str, table: str, quiet: bool = False) -> int:
+    def _load(self, task: TableTask, sql: str, sconn, tconn, db_schema: str, table: str,
+              quiet: bool = False, staging: bool = False) -> int:
         """Stream a source SELECT into a (new copy of a) target table, in the caller's transaction."""
         name = task.source.qualified_name
         copied = 0
@@ -405,7 +406,8 @@ class Replicator:
             reader = coalesce(reader=reader, max_rows=self.config.ingest.batch_rows,
                               max_bytes=self.config.ingest.batch_bytes)
             reader = counting(reader=reader, on_batch=progress)
-            self.target.ingest(conn=tconn, db_schema=db_schema, table=table, reader=reader, track=self.track)
+            ingest = self.target.stage if staging else self.target.ingest
+            ingest(conn=tconn, db_schema=db_schema, table=table, reader=reader, track=self.track)
         return copied
 
     def copy_tables(self, plan: Plan, store: StateStore, run_id: str, table_state: dict,
@@ -681,7 +683,8 @@ class Replicator:
         refresh_mode = "full" if self.options.full_refresh else self.config.refresh.mode
         target_conn = self.target.connect()
         try:
-            store = self.target.state_store(conn=target_conn, db_schema=self.config.state.db_schema)
+            store = self.target.state_store(conn=target_conn, db_schema=self.config.state.db_schema,
+                                            replication=self.config.name)
             store.ensure()
             store.start_run(run_id=run_id, replication=self.config.name, tool_version=__version__,
                             refresh_mode=refresh_mode, row_limit=self.options.row_limit)

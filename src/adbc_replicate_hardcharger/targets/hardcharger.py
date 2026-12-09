@@ -65,7 +65,7 @@ class HardchargerTarget:
     prepare_reader = staticmethod(transform)
     is_transient = staticmethod(is_transient)
 
-    def state_store(self, conn, db_schema: str) -> StateStore:
+    def state_store(self, conn, db_schema: str, replication: str | None = None) -> StateStore:
         return StateStore(target=self, conn=conn, db_schema=db_schema)
 
     def __init__(self, config: HardchargerConfig) -> None:
@@ -185,6 +185,8 @@ class HardchargerTarget:
             rows = cur.adbc_ingest(table_name=table, data=reader, mode="replace",
                                    catalog_name=self.catalog, db_schema_name=db_schema)
         return rows
+
+    stage = ingest
 
     def merge(self, conn, db_schema: str, table: str, key: list[str], staging_db_schema: str, changes: str,
               keys: str | None) -> tuple[int, int]:
