@@ -25,7 +25,7 @@ from .planner import PlanError, build_plan
 from .sources import make_source
 from .state import StateStore, column_signature
 from .targets import make_target
-from .targets.base import DuplicateKeyError, Target
+from .targets.base import DuplicateKeyError, ExistingTableError, Target
 from .views import ViewTranslationError, create_view_sql, load_override, translate_view
 
 EXIT_OK = 0
@@ -54,6 +54,13 @@ class RunSummary:
     view_failures: dict[str, str]
     table_failures: dict[str, str]
     exit_code: int
+
+
+def unmanaged_table_message(db_schema: str, table: str) -> str:
+    return (f"{db_schema}.{table} already exists in the destination and this replication didn't create it "
+            "(it has no sync state), so it was left unchanged. Write to another schema (target_db_schema), "
+            "drop or rename the existing table, or set target.replace_existing_tables: true to let this "
+            "replication replace it.")
 
 
 def _filter_plan(plan: Plan, only: list[str]) -> Plan:
@@ -175,6 +182,11 @@ class Replicator:
                        and self.options.row_limit is None and not self.options.full_refresh)
         token = self.source.change_token() if incremental and not task.watermark_column else None
         try:
+            if previous is None and exists_as_table and not self.target.replace_existing_tables:
+                # Every write below (a copy replaces, a merge needs sync state) would land on a table this
+                # replication didn't create. Refuse before reading the source.
+                raise ExistingTableError(unmanaged_table_message(db_schema=task.target_db_schema,
+                                                                 table=task.target_table))
             signature = self.signature(task=task)
             if self.options.row_limit is not None:
                 reason = f"sample of at most {self.options.row_limit:,} rows"
@@ -265,6 +277,9 @@ class Replicator:
                 task=task, sconn=sconn, tconn=tconn, exists_as_view=exists_as_view))
             return TableResult(task=task, action="copied", reason=reason, rows=rows, row_count=row_count,
                                fingerprint=fingerprint, seconds=time.monotonic() - started, change_token=token)
+        except ExistingTableError as e:
+            return TableResult(task=task, action="failed", error=f"{type(e).__name__}: {e}", refused=True,
+                               seconds=time.monotonic() - started)
         except Exception as e:
             with suppress(Exception):
                 tconn.rollback()
@@ -423,8 +438,14 @@ class Replicator:
                 self.emit("table_copied", f"  ✅ {name}: {fmt_rows(result.rows)} rows in {fmt_seconds(result.seconds)}"
                           + (f" (excluded {', '.join(task.excluded_columns)})" if task.excluded_columns else ""),
                           table=name, target=target_name, rows=result.rows, seconds=round(result.seconds, 2))
-                if self.options.row_limit is not None:
+                if self.options.row_limit is not None and self.target.replace_existing_tables:
                     store.forget_table(db_schema=task.target_db_schema, table=task.target_table)
+                elif self.options.row_limit is not None:
+                    # Keep the sampled table managed (a target that refuses unmanaged tables would refuse it
+                    # next run), with no fingerprint, marker or token, so the next run copies it whole.
+                    store.save_table(task=task, change_marker=None, fingerprint=None, row_count=None,
+                                     column_signature=self.signature(task=task), copied=True, run_id=run_id,
+                                     change_token=None)
                 else:
                     store.save_table(task=task, change_marker=self.source.change_marker(obj=task.source),
                                      fingerprint=result.fingerprint, row_count=result.row_count,
@@ -450,7 +471,8 @@ class Replicator:
             elif result.action == "failed":
                 self.emit("table_failed", f"  ❌ {name}: {result.error}", level="error", table=name,
                           target=target_name, error=result.error)
-                if self.config.on_table_error == "abort":
+                # A refused table wrote nothing, so it is no reason to stop the others.
+                if self.config.on_table_error == "abort" and not result.refused:
                     self._stop.set()
             store.record_object(run_id=run_id, kind="table", source_name=name, db_schema=task.target_db_schema,
                                 name=task.target_table, action=result.action, reason=result.reason or None,

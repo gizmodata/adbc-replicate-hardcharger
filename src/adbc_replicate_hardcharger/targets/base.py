@@ -13,8 +13,14 @@ class DuplicateKeyError(Exception):
     """The staged rows do not have a unique merge key."""
 
 
+class ExistingTableError(Exception):
+    """The destination table exists, but this replication didn't create it."""
+
+
 class Target(Protocol):
     catalog: str | None
+    # False: refuse to replace a destination table that exists but has no sync state
+    replace_existing_tables: bool
 
     def connect(self): ...
     def worker_connection(self, conn): ...

@@ -110,3 +110,4 @@ class TableResult:
     error: str | None = None
     change_token: str | None = None   # where the next incremental read starts (e.g. an Oracle SCN)
     deleted: int | None = None        # rows removed by an incremental merge's delete detection
+    refused: bool = False             # failed before touching the destination: other tables still run

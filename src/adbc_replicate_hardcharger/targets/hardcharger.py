@@ -62,6 +62,8 @@ class TargetCatalogError(Exception):
 
 class HardchargerTarget:
     dialect = "duckdb"
+    # The destination is the replication's own server, which it may overwrite (unchanged since 1.0).
+    replace_existing_tables = True
     prepare_reader = staticmethod(transform)
     is_transient = staticmethod(is_transient)
 

@@ -65,6 +65,8 @@ class SnowflakeTarget:
     def __init__(self, config):
         self.config = config
         self.catalog = None
+        # The destination is the customer's warehouse: never replace a table this replication didn't create.
+        self.replace_existing_tables = config.replace_existing_tables
 
     def connect(self):
         from adbc_driver_snowflake import dbapi

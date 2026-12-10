@@ -109,3 +109,59 @@ def test_full_copy_then_incremental_merge(hardcharger, destination):
                         ("TABLE_STATE", "VIEW_STATE", "RUN_LOG", "RUN_OBJECTS")]
         execute(conn=destination, statements=[f"DROP TABLE IF EXISTS {name}" for name in [target, *state_tables]])
         execute(conn=hardcharger, statements=[f'DROP SCHEMA "{source_schema}" CASCADE'])
+
+
+def test_existing_table_is_replaced_only_when_allowed(hardcharger, destination):
+    import hashlib
+    import uuid
+
+    from conftest import HARDCHARGER_PASSWORD, HARDCHARGER_URI, HARDCHARGER_USERNAME, execute
+
+    from adbc_replicate_hardcharger.config import parse_config
+    from adbc_replicate_hardcharger.engine import Replicator, unmanaged_table_message
+
+    source_schema = "hc_" + uuid.uuid4().hex
+    table = "HC_EXISTING_" + uuid.uuid4().hex.upper()
+    schema = "HARDCHARGER_OUT"
+    options = snowflake_test_options(catalog="GIZMODATA_REPLICATION_TEST", role="GIZMODATA_REPLICATION_CI_WRITER")
+    options["adbc.snowflake.sql.schema"] = schema
+
+    def config(**target):
+        return parse_config(data={
+            "version": 1, "name": table, "source": {"type": "hardcharger", "uri": HARDCHARGER_URI,
+                                                    "username": HARDCHARGER_USERNAME, "password": HARDCHARGER_PASSWORD},
+            "target": {"type": "snowflake", "options": options, **target},
+            "objects": [{"db_schemas": [source_schema], "tables": [table], "views": [], "target_db_schema": schema}],
+            "naming": {"case": "preserve"}, "state": {"db_schema": schema},
+        })
+
+    source = f'"{source_schema}"."{table}"'
+    target = f'"{schema}"."{table}"'
+    execute(conn=hardcharger, statements=[f'CREATE SCHEMA "{source_schema}"'])
+    try:
+        execute(conn=hardcharger, statements=[f"CREATE TABLE {source} (id INTEGER)",
+                                              f"INSERT INTO {source} VALUES (1), (2)"])
+        # a customer's table of the same name, which this replication didn't create
+        execute(conn=destination, statements=[f'CREATE TABLE {target} ("theirs" VARCHAR)',
+                                              f"INSERT INTO {target} VALUES ('keep me')"])
+        refused = Replicator(config=config()).run()
+        assert refused.exit_code == 1 and refused.stats["tables_failed"] == 1, refused
+        assert refused.table_failures == {
+            f"{source_schema}.{table}": "ExistingTableError: " + unmanaged_table_message(db_schema=schema, table=table)}
+        assert query(conn=destination, sql=f'SELECT "theirs" FROM {target}') == [("keep me",)]
+
+        allowed = Replicator(config=config(replace_existing_tables=True)).run()
+        assert allowed.exit_code == 0 and allowed.stats["tables_copied"] == 1, allowed
+        assert query(conn=destination, sql=f'SELECT "id" FROM {target} ORDER BY "id"') == [(1,), (2,)]
+
+        # now the replication's own table: replaced without the setting
+        execute(conn=hardcharger, statements=[f"INSERT INTO {source} VALUES (3)"])
+        managed = Replicator(config=config()).run()
+        assert managed.exit_code == 0 and managed.stats["tables_copied"] == 1, managed
+        assert query(conn=destination, sql=f'SELECT "id" FROM {target} ORDER BY "id"') == [(1,), (2,), (3,)]
+    finally:
+        state_prefix = "ADBC_REPLICATE_" + hashlib.sha256(table.encode()).hexdigest()[:16].upper()
+        state_tables = [f'"{schema}".{state_prefix}_{name}' for name in
+                        ("TABLE_STATE", "VIEW_STATE", "RUN_LOG", "RUN_OBJECTS")]
+        execute(conn=destination, statements=[f"DROP TABLE IF EXISTS {name}" for name in [target, *state_tables]])
+        execute(conn=hardcharger, statements=[f'DROP SCHEMA "{source_schema}" CASCADE'])

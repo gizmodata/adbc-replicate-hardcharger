@@ -129,6 +129,12 @@ class SnowflakeTarget(_Model):
     uri: str | None = None
     options: dict[str, str] = Field(default_factory=dict)
     checkpoint: Literal[False] = False
+    replace_existing_tables: bool = Field(
+        default=False,
+        description="Replace a destination table that already exists but has no sync state from this "
+                    "replication (one it didn't create). Off: such a table fails with an error and the "
+                    "other tables are still copied.",
+    )
 
 
 class HardchargerTarget(_HardchargerConnection):
