@@ -378,6 +378,7 @@ def test_scrub_leaves_plain_text_and_short_values():
 
 
 def test_plan_never_connects_to_the_snowflake_destination(tmp_path, monkeypatch):
+    pytest.importorskip(modname="duckdb")  # the plan reads a DuckDB source (no wheels yet for the newest Python)
     import json
 
     from click.testing import CliRunner
