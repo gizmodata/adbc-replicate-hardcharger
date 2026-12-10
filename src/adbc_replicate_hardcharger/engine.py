@@ -171,16 +171,8 @@ class Replicator:
         return None
 
     def build_plan(self, source_conn) -> Plan:
-        return _filter_plan(plan=build_plan(config=self.config, source=self.source, conn=source_conn,
-                                            target_default_db_schema=getattr(self.target, "default_db_schema", None)),
+        return _filter_plan(plan=build_plan(config=self.config, source=self.source, conn=source_conn),
                             only=self.options.only)
-
-    def needs_target_schema(self) -> bool:
-        """True when planning needs the destination connection's current schema: a Snowflake destination with
-        a rule that names no schema and no adbc.snowflake.sql.schema option."""
-        return (self.config.target.type == "snowflake"
-                and not self.config.target.options.get("adbc.snowflake.sql.schema")
-                and any(not rule.target_db_schema for rule in self.config.objects))
 
     def view_definitions(self, plan: Plan, source_conn) -> dict[tuple[str | None, str, str], str]:
         """{(catalog, db_schema, view name): definition} for every view in the plan, per source catalog, so views

@@ -11,10 +11,6 @@ from adbc_replicate_hardcharger.scrub import config_secrets, scrub
 from adbc_replicate_hardcharger.state import StateStore
 from adbc_replicate_hardcharger.targets.snowflake import NO_DATABASE, SnowflakeTarget, staged_table
 
-NO_SCHEMA = ("objects[{index}]: the Snowflake destination has no schema for this rule: set its destination schema "
-             "(target_db_schema), or give the Connection a schema")
-
-
 # ---- a source with two catalogs holding the same names ---------------------------------------------------------
 
 class _TwoCatalogs:
@@ -325,41 +321,24 @@ class _OneSchema:
         return None
 
 
-def _snowflake_plan(rule, options=None, default=None):
+def _snowflake_plan(rule, options=None):
     config = parse_config(data={"version": 1, "source": {"type": "duckdb"},
                                 "target": {"type": "snowflake", "options": options or {}},
                                 "objects": [{"db_schemas": ["other"], "views": [], "target_db_schema": "X"},
                                             {"db_schemas": ["main"], "views": [], **rule}]})
-    return build_plan(config=config, source=_OneSchema(), conn=None, target_default_db_schema=default)
+    return build_plan(config=config, source=_OneSchema(), conn=None)
 
 
-def test_snowflake_rule_without_any_schema_is_refused_by_index():
-    with pytest.raises(PlanError) as e:
-        _snowflake_plan(rule={})
-    assert str(e.value) == NO_SCHEMA.format(index=1)
-
-
-@pytest.mark.parametrize(argnames=("rule", "options", "default", "expected"), argvalues=[
-    ({"target_db_schema": "Raw"}, None, None, "Raw"),
-    ({}, {"adbc.snowflake.sql.schema": "OPT"}, None, "OPT"),
-    ({}, None, "CURRENT", "CURRENT"),
-    ({"target_db_schema": "Raw"}, {"adbc.snowflake.sql.schema": "OPT"}, "CURRENT", "Raw"),
-    ({}, {"adbc.snowflake.sql.schema": "OPT"}, "CURRENT", "OPT"),
+@pytest.mark.parametrize(argnames=("rule", "options", "expected"), argvalues=[
+    ({"target_db_schema": "Raw"}, None, "Raw"),
+    ({}, {"adbc.snowflake.sql.schema": "OPT"}, "OPT"),
+    ({"target_db_schema": "Raw"}, {"adbc.snowflake.sql.schema": "OPT"}, "Raw"),
+    # neither: the source db_schema's name, as in 2.5.0 (never the session's current schema)
+    ({}, None, "main"),
 ])
-def test_snowflake_rule_schema_order(rule, options, default, expected):
-    plan = _snowflake_plan(rule=rule, options=options, default=default)
+def test_snowflake_rule_schema_order(rule, options, expected):
+    plan = _snowflake_plan(rule=rule, options=options)
     assert [(t.target_db_schema, t.target_table) for t in plan.tables] == [(expected, "orders")]
-
-
-def test_needs_target_schema_only_when_a_rule_relies_on_it():
-    def replicator(rule, options=None):
-        return Replicator(config=parse_config(data={
-            "version": 1, "source": {"type": "duckdb"}, "target": {"type": "snowflake", "options": options or {}},
-            "objects": [{"db_schemas": ["main"], "views": [], **rule}]}))
-
-    assert replicator(rule={}).needs_target_schema() is True
-    assert replicator(rule={"target_db_schema": "X"}).needs_target_schema() is False
-    assert replicator(rule={}, options={"adbc.snowflake.sql.schema": "S"}).needs_target_schema() is False
 
 
 def test_schema_documents_both_catalog_settings():
@@ -394,33 +373,23 @@ def test_scrub_leaves_plain_text_and_short_values():
     assert scrub(text=None) is None
 
 
-def test_plan_asks_the_snowflake_destination_for_its_schema_and_scrubs_a_failure(tmp_path, monkeypatch):
+def test_plan_never_connects_to_the_snowflake_destination(tmp_path, monkeypatch):
     import json
 
     from click.testing import CliRunner
 
     from adbc_replicate_hardcharger.cli import main
 
-    secret = "pkcs8-secret-value"
     path = tmp_path / "replicate.json"
     path.write_text(data=json.dumps(obj={
-        "version": 1, "source": {"type": "duckdb"},
-        "target": {"type": "snowflake",
-                   "options": {"adbc.snowflake.sql.client_option.jwt_private_key_pkcs8_value": secret}},
+        "version": 1, "source": {"type": "duckdb"}, "target": {"type": "snowflake", "options": {}},
         "objects": [{"db_schemas": ["main"], "views": []}]}))
 
     def refuse(self):
-        raise ConnectionError(f"login failed with key {secret}")
+        raise AssertionError("plan connected to the destination")
 
     monkeypatch.setattr(target=SnowflakeTarget, name="open", value=refuse)
-    result = CliRunner().invoke(cli=main, args=["plan", "--config", str(path)])
-    assert result.exit_code == 1
-    assert result.stderr == ("❌ can't connect to the Snowflake destination to find its schema: ConnectionError: "
-                             "login failed with key ***\n")
-    # positive twin: a rule naming its schema needs no destination connection (the plan reaches the source)
-    data = json.loads(s=path.read_text())
-    data["objects"][0]["target_db_schema"] = "RAW"
-    path.write_text(data=json.dumps(obj=data))
+    monkeypatch.setattr(target=SnowflakeTarget, name="connect", value=refuse)
     result = CliRunner().invoke(cli=main, args=["plan", "--config", str(path), "--format", "json"])
     assert result.exit_code == 0, result.output
     assert json.loads(s=result.stdout)["tables"] == []

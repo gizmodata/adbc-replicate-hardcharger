@@ -28,13 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A Snowflake destination no longer needs a current schema: only a database (`target.catalog` or the
   connection's). Without one it fails with "The Snowflake destination has no database: choose one in the
-  step's Database field or set the Connection's Database." A rule without `target_db_schema` writes to the
-  `adbc.snowflake.sql.schema` option's schema, else the connection's current schema (it used to write to a
-  schema named after the source db_schema when the option was unset); with neither, the plan refuses that
-  rule: `objects[<i>]: the Snowflake destination has no schema for this rule: set its destination schema
-  (target_db_schema), or give the Connection a schema`. A session without a current schema is pointed at the
-  sync-state schema (`USE SCHEMA`) before a bulk load, because the Snowflake driver puts its upload stage in
-  the current schema.
+  step's Database field or set the Connection's Database." Destination schemas are chosen as before: a rule's
+  `target_db_schema`, else the `adbc.snowflake.sql.schema` option, else the source db_schema's name. A session
+  without a current schema is pointed at the sync-state schema (`USE SCHEMA`) before a bulk load, because the
+  Snowflake driver puts its upload stage in the current schema.
 - Objects read from a named catalog (`objects[].catalog`) are reported as `catalog.db_schema.name` in plans,
   events, the run log and failures, so two catalogs' objects of the same name are told apart.
 

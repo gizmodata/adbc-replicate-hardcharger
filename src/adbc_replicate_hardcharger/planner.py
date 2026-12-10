@@ -125,20 +125,13 @@ def _watermark(task: TableTask, column: str | None) -> tuple[str | None, str | N
     return found.name, None
 
 
-def snowflake_schema_missing(index: int) -> str:
-    return (f"objects[{index}]: the Snowflake destination has no schema for this rule: set its destination schema "
-            "(target_db_schema), or give the Connection a schema")
-
-
 def _maps(plan: Plan, catalog: str | None) -> dict[str, dict]:
     """The per-catalog view-translation maps of `catalog` (see Plan.by_catalog)."""
     return plan.by_catalog.setdefault(catalog, {"name_map": {}, "column_types": {}, "column_names": {},
                                                 "column_renames": {}, "excluded_columns": {}})
 
 
-def build_plan(config: ReplicationConfig, source, conn, target_default_db_schema: str | None = None) -> Plan:
-    """`target_default_db_schema`: the Snowflake destination connection's current schema (None when it has none
-    or isn't known), the destination of rules that name none."""
+def build_plan(config: ReplicationConfig, source, conn) -> Plan:
     case = config.naming.case
     plan = Plan(tables=[], views=[])
     seen: set[tuple[str | None, str, str]] = set()
@@ -155,10 +148,9 @@ def build_plan(config: ReplicationConfig, source, conn, target_default_db_schema
         snowflake_schema = None
         if config.target.type == "snowflake":
             # An explicitly selected Snowflake schema is case sensitive, independent of table/column naming.
-            snowflake_schema = (rule.target_db_schema or config.target.options.get("adbc.snowflake.sql.schema")
-                                or target_default_db_schema)
-            if not snowflake_schema:
-                raise PlanError(snowflake_schema_missing(index=index))
+            # A rule naming neither keeps the source db_schema's name (after naming.case), as before 2.5.1: never
+            # the session's current schema, so a Connection's schema setting can't move existing destinations.
+            snowflake_schema = rule.target_db_schema or config.target.options.get("adbc.snowflake.sql.schema")
         source.check_catalog(conn=conn, catalog=rule.catalog)
         if rule.catalog not in schema_cache:
             schema_cache[rule.catalog] = source.list_db_schemas(conn=conn, catalog=rule.catalog)

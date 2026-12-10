@@ -18,7 +18,6 @@ from .config import ConfigError, json_schema, load_config
 from .engine import EXIT_CONFIG, EXIT_FAILED, EXIT_OK, Replicator, RunOptions
 from .events import Reporter, fmt_seconds
 from .planner import PlanError
-from .scrub import scrub
 from .views import ViewTranslationError, create_view_sql, load_override, translate_view
 
 CONFIG_OPTION = click.option("-c", "--config", "config_path", required=True, type=click.Path(dir_okay=False),
@@ -148,13 +147,6 @@ def plan(config_path, env_file, fmt, show_sql, only) -> None:
         _fail(message=str(e))
     replicator = Replicator(config=config, reporter=Reporter(fmt="text", quiet=True),
                             options=RunOptions(only=list(only)))
-    if replicator.needs_target_schema():
-        # A rule writes to the Snowflake connection's current schema: ask the destination which one that is.
-        try:
-            replicator.target.connect().close()
-        except Exception as e:
-            _fail(message=f"can't connect to the Snowflake destination to find its schema: {type(e).__name__}: "
-                          f"{scrub(text=str(e), config=config)}", code=EXIT_FAILED)
     source = replicator.source
     conn = source.connect()
     try:
