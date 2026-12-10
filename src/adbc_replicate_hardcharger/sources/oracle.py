@@ -115,6 +115,11 @@ class OracleSource(Source):
     def list_db_schemas(self, conn, catalog: str | None) -> list[str]:
         return [r[0] for r in self.fetch_all(conn=conn, sql="SELECT username FROM all_users ORDER BY username")]
 
+    def browse_db_schemas(self, conn) -> list[str]:
+        # Leave out the schemas Oracle creates and maintains itself (SYS, SYSTEM, XDB, ...).
+        return [r[0] for r in self.fetch_all(conn=conn, sql=(
+            "SELECT username FROM all_users WHERE oracle_maintained = 'N' ORDER BY username"))]
+
     def list_objects(self, conn, catalog: str | None, db_schemas: list[str]) -> list[SourceObject]:
         owners = in_list(values=db_schemas)
         objects: dict[tuple[str, str], SourceObject] = {}

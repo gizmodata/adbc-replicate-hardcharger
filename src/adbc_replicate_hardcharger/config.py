@@ -124,10 +124,17 @@ SourceConfig = Annotated[
 
 
 class SnowflakeTarget(_Model):
-    """Snowflake destination. Set database, warehouse, schema and role through driver options."""
+    """Snowflake destination. Set the account, warehouse and role (and a default database and schema) through
+    driver options."""
     type: Literal["snowflake"]
     uri: str | None = None
     options: dict[str, str] = Field(default_factory=dict)
+    catalog: str | None = Field(
+        default=None,
+        description="Snowflake database to write into, as Snowflake names it (unquoted names are upper case). "
+                    "Every table, stage and the sync state are qualified with it. Default: the connection's "
+                    "current database.",
+    )
     checkpoint: Literal[False] = False
     replace_existing_tables: bool = Field(
         default=False,
@@ -177,7 +184,8 @@ class ObjectRule(_Model):
     catalog: str | None = Field(
         default=None,
         description="Source catalog (database) to read from. Default: the connection's current catalog. "
-                    "Only sources that can query across catalogs (Snowflake, DuckDB) accept another one.",
+                    "Only sources that can query across catalogs (Snowflake, DuckDB, Hardcharger) accept another "
+                    "one.",
     )
     db_schemas: Patterns = Field(description="Source db_schemas. " + _PATTERN_HELP)
     tables: Patterns = Field(default_factory=lambda: ["*"], description="Tables to copy. " + _PATTERN_HELP)

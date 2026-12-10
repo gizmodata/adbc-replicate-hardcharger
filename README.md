@@ -46,7 +46,26 @@ loads); this product targets Hardcharger, GizmoData's DuckDB 2.0 server, only.
 
 ## Snowflake destinations
 
-Set `target.type` to `snowflake` and supply the database, schema, warehouse and role in the Snowflake ADBC options. Set `views: []` on every object rule. Tables and columns use the configured naming case and are quoted. The configured Connection schema is the default destination and state schema. Set `target_db_schema` on a rule to override the destination or `state.db_schema` to store history separately. Use a dedicated schema and a role with warehouse usage and permission to create tables and stages. Sync state is scoped by replication name. Schedule one run at a time for each replication and give jobs writing to the same schema distinct names.
+Set `target.type` to `snowflake` and supply the warehouse and role (and a default database and schema) in the Snowflake ADBC options. Set `views: []` on every object rule. Tables and columns use the configured naming case and are quoted. Use a dedicated schema and a role with warehouse usage and permission to create tables and stages. Sync state is scoped by replication name. Schedule one run at a time for each replication and give jobs writing to the same schema distinct names.
+
+- **Database:** `target.catalog` names the Snowflake database to write into (as Snowflake spells it: unquoted names are upper case); every table, staging table and the sync-state tables are named with it. Default: the connection's current database. With neither, a run fails with "The Snowflake destination has no database: choose one in the step's Database field or set the Connection's Database."
+- **Schema:** a rule's `target_db_schema` is its destination schema; without it, the `adbc.snowflake.sql.schema` option's schema, else the connection's current schema. A rule with none of these is refused by `plan` and `run` (`objects[0]: the Snowflake destination has no schema for this rule: set its destination schema (target_db_schema), or give the Connection a schema`). The sync state goes to `state.db_schema` (default: the option's schema, else `_adbc_replicate_hardcharger`). The connection needs no current schema: a session without one (or in another database) is pointed at the sync-state schema before a bulk load, because the Snowflake driver puts its upload stage in the session's current schema.
+
+```yaml
+target:
+  type: snowflake
+  catalog: ANALYTICS                 # the Snowflake database to write into
+  options:
+    adbc.snowflake.sql.account: ${SNOWFLAKE_ACCOUNT}
+    adbc.snowflake.sql.warehouse: REPLICATOR_WH
+    adbc.snowflake.sql.role: REPLICATOR_ROLE
+objects:
+  - db_schemas: [billing]
+    views: []
+    target_db_schema: BILLING_RAW    # case sensitive: Snowflake schema names are used as written
+state:
+  db_schema: REPLICATION_STATE
+```
 
 A table that already exists in the destination but has no sync state from this replication (one it didn't create) is never replaced: that table fails with an error naming it and the setting below, and the other tables are still copied. Set `target.replace_existing_tables: true` to let the replication replace such tables; once it has copied a table, the table is its own and later runs replace or merge it without the setting. A table it created and you dropped is created again.
 
@@ -231,7 +250,8 @@ Python 3.15, `all` leaves out `duckdb` until DuckDB publishes 3.15 wheels.
 | `adbc-replicate-hardcharger init [PATH]` | Write a starter config. |
 | `adbc-replicate-hardcharger validate --config CONFIG` | Check a config without connecting to anything. |
 | `adbc-replicate-hardcharger test-connection --config CONFIG` | Connect to the source and target and report what each sees. |
-| `adbc-replicate-hardcharger plan --config CONFIG [--show-sql] [--format json]` | Show what a run would copy, the target names, excluded and masked columns, and whether each view translates. Connects to the source only. |
+| `adbc-replicate-hardcharger browse --config CONFIG [--format json] [--timeout 60]` | List the catalogs and db_schemas the source and the target each offer (see below). |
+| `adbc-replicate-hardcharger plan --config CONFIG [--show-sql] [--format json]` | Show what a run would copy, the target names, excluded and masked columns, and whether each view translates. Connects to the source only (and to a Snowflake destination when a rule writes to its current schema). |
 | `adbc-replicate-hardcharger run --config CONFIG` | Replicate. Options: `--full-refresh`, `--row-limit N`, `--tables 'HR.EMP*'` (repeatable), `--parallelism N`, `--skip-views`, `--log-format json`, `--quiet`. |
 | `adbc-replicate-hardcharger test-notifications --config CONFIG` | Send a test message to every configured webhook. |
 | `adbc-replicate-hardcharger schema` | Print the config's JSON Schema. |
@@ -242,6 +262,32 @@ Python 3.15, `all` leaves out `duckdb` until DuckDB publishes 3.15 wheels.
 `2` config or plan error (e.g. a mask rule that matches nothing) · `3` completed, but some
 views couldn't be created · `130` / `143` interrupted by SIGINT / SIGTERM. Schedulers can
 alert on anything non-zero.
+
+**`browse`** signs in to the source and to the target, each on its own and at the same time, and lists
+what each offers, so a UI can show pickers instead of asking for names. `--format json` prints one document:
+
+```json
+{
+  "source": {"ok": true, "type": "hardcharger", "current_catalog": "warehouse", "current_db_schema": "main",
+             "catalogs": [{"name": "archive", "db_schemas": ["main"]},
+                          {"name": "warehouse", "db_schemas": ["billing", "main"]}],
+             "truncated": false, "error": null},
+  "target": {"ok": false, "type": "snowflake", "current_catalog": null, "current_db_schema": null,
+             "catalogs": [], "truncated": false, "error": "ProgrammingError: ..."}
+}
+```
+
+A side that fails to sign in or list, or doesn't answer within `--timeout` seconds, is `"ok": false` with its
+error (credentials from the config, URI passwords, `password=...` pairs and private keys are replaced by `***`),
+and the other side is still listed. The exit code is 0 whenever the document was printed, 2 for a config that
+doesn't load. `current_catalog` / `current_db_schema` are where the connection lands (`null` when it has none,
+e.g. a Snowflake user without a default schema); a rule or target that names no catalog uses them. Catalogs and
+db_schemas are sorted by name; system ones are left out (catalogs `system`, `temp`, `_hardcharger*` and internal
+ones starting with `_`; db_schemas `information_schema`, `pg_catalog` and the replication's state schema, by
+default `_adbc_replicate_hardcharger`). At most 500 catalogs and 5,000 db_schemas are listed (`"truncated": true`
+when cut). Hardcharger, DuckDB and Snowflake list every catalog (Snowflake with `SHOW TERSE DATABASES` and
+`SHOW TERSE SCHEMAS IN ACCOUNT`); Oracle and PostgreSQL list only the connection's own catalog, the only one
+they read (Oracle without the schemas Oracle maintains, such as `SYS`).
 
 **Stopping a run** (Ctrl-C, `kill`, or Kubernetes evicting the pod) cancels every statement in
 flight, in every worker, so their target transactions roll back and no server session is left
@@ -698,6 +744,9 @@ objects:
   - db_schemas: [public, billing]
 ```
 
+- `objects[].catalog` reads another catalog (database) attached on the server, as `catalog.db_schema.table`;
+  `browse` lists them. Objects from a named catalog are reported as `catalog.db_schema.table`, and two
+  catalogs' objects of the same name must land on different target names (set `target_db_schema`).
 - A large result arrives split into partitions read at once. `consistency: serializable` reads every
   table in one transaction; `snapshot` isn't offered (DuckDB can't share a snapshot between
   connections). Views are read from `duckdb_views()`, and change detection fingerprints in the server,

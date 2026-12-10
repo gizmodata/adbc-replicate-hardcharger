@@ -18,6 +18,7 @@ from .config import ConfigError, json_schema, load_config
 from .engine import EXIT_CONFIG, EXIT_FAILED, EXIT_OK, Replicator, RunOptions
 from .events import Reporter, fmt_seconds
 from .planner import PlanError
+from .scrub import scrub
 from .views import ViewTranslationError, create_view_sql, load_override, translate_view
 
 CONFIG_OPTION = click.option("-c", "--config", "config_path", required=True, type=click.Path(dir_okay=False),
@@ -138,7 +139,8 @@ def plan(config_path, env_file, fmt, show_sql, only) -> None:
     """Show what a run would copy, without writing anything.
 
     Connects to the source only: lists the matching tables and views, their target names,
-    excluded and masked columns, and whether each view translates.
+    excluded and masked columns, and whether each view translates. (A Snowflake destination is asked for its
+    current schema when a rule writes there.)
     """
     try:
         config = _load(config_path=config_path, env_file=env_file)
@@ -146,6 +148,13 @@ def plan(config_path, env_file, fmt, show_sql, only) -> None:
         _fail(message=str(e))
     replicator = Replicator(config=config, reporter=Reporter(fmt="text", quiet=True),
                             options=RunOptions(only=list(only)))
+    if replicator.needs_target_schema():
+        # A rule writes to the Snowflake connection's current schema: ask the destination which one that is.
+        try:
+            replicator.target.connect().close()
+        except Exception as e:
+            _fail(message=f"can't connect to the Snowflake destination to find its schema: {type(e).__name__}: "
+                          f"{scrub(text=str(e), config=config)}", code=EXIT_FAILED)
     source = replicator.source
     conn = source.connect()
     try:
@@ -153,10 +162,7 @@ def plan(config_path, env_file, fmt, show_sql, only) -> None:
             the_plan = replicator.build_plan(source_conn=conn)
         except PlanError as e:
             _fail(message=str(e))
-        definitions = {}
-        for catalog in sorted({v.source.catalog for v in the_plan.views}, key=lambda c: c or ""):
-            in_catalog = [v.source for v in the_plan.views if v.source.catalog == catalog]
-            definitions.update(source.view_definitions(conn=conn, catalog=catalog, views=in_catalog))
+        definitions = replicator.view_definitions(plan=the_plan, source_conn=conn)
 
         tables_out = []
         for t in the_plan.tables:
@@ -183,20 +189,18 @@ def plan(config_path, env_file, fmt, show_sql, only) -> None:
                                           target_catalog=config.target.catalog)
                     entry["status"] = "override"
                 else:
-                    definition = definitions.get((v.source.db_schema, v.source.name))
+                    definition = definitions.get((v.source.catalog, v.source.db_schema, v.source.name))
                     if not definition:
                         raise ViewTranslationError("the source returned no definition (no privilege on it?)")
                     sql = translate_view(definition=definition, source_dialect=source.dialect,
                                          view_db_schema=v.source.db_schema, target_db_schema=v.target_db_schema,
-                                         target_view=v.target_view, name_map=the_plan.name_map,
+                                         target_view=v.target_view,
                                          case=config.naming.case, source_columns=[c.name for c in v.source.columns],
                                          target_catalog=config.target.catalog,
                                          pseudo_columns=config.views.source_pseudo_columns,
                                          time_zone=config.views.source_time_zone,
                                          functions=config.views.functions,
-                                         column_renames=the_plan.column_renames,
-                                         column_types=the_plan.column_types, column_names=the_plan.column_names,
-                                         excluded_columns=the_plan.excluded_columns)
+                                         **the_plan.view_maps(catalog=v.source.catalog))
                     entry["status"] = "translates"
                 if show_sql:
                     entry["sql"] = sql
@@ -326,6 +330,43 @@ def test_connection(config_path, env_file) -> None:
         ok = False
         click.echo(f"❌ Target ({config.target.type}): {type(e).__name__}: {e}")
     sys.exit(EXIT_OK if ok else EXIT_FAILED)
+
+
+@main.command()
+@CONFIG_OPTION
+@ENV_FILE_OPTION
+@click.option("--format", "fmt", type=click.Choice(["text", "json"]), default="text", show_default=True,
+              help="json: one document, {\"source\": {...}, \"target\": {...}} (for UIs).")
+@click.option("--timeout", "timeout_seconds", type=click.FloatRange(min=1), default=60.0, show_default=True,
+              help="Seconds each side may take to sign in and list.")
+def browse(config_path, env_file, fmt, timeout_seconds) -> None:
+    """List the catalogs and db_schemas the source and the target offer.
+
+    Signs in to each side on its own: one failing doesn't stop the other, and its error is part of the
+    output. Exits 0 whenever the listing was printed; 2 for a config that doesn't load.
+    """
+    from .browse import browse as browse_sides
+
+    try:
+        config = _load(config_path=config_path, env_file=env_file)
+    except ConfigError as e:
+        _fail(message=str(e))
+    document, finished = browse_sides(config=config, timeout_seconds=timeout_seconds)
+    if fmt == "json":
+        click.echo(json.dumps(document, indent=2))
+    else:
+        for label, side in (("Source", document["source"]), ("Target", document["target"])):
+            if not side["ok"]:
+                click.echo(f"❌ {label} ({side['type']}): {side['error']}")
+                continue
+            click.echo(f"✅ {label} ({side['type']}): current catalog {side['current_catalog']}, db_schema "
+                       f"{side['current_db_schema']}" + (" (listing truncated)" if side["truncated"] else ""))
+            for catalog in side["catalogs"]:
+                click.echo(f"  • {catalog['name']}: {', '.join(catalog['db_schemas']) or '(no db_schemas)'}")
+    sys.stdout.flush()
+    if not finished:
+        os._exit(EXIT_OK)   # a side still blocked in its driver must not keep the process alive
+    sys.exit(EXIT_OK)
 
 
 @main.command()

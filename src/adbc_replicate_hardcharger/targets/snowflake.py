@@ -1,4 +1,10 @@
-"""Stage an Arrow stream in Snowflake using the connection's current database and schema."""
+"""A Snowflake destination: every table, staging table and the sync state are named with the destination
+database (target.catalog, default: the connection's current database) and their own schema, never the session's
+current schema, which a Connection may not have.
+
+The Snowflake ADBC driver's bulk ingest puts the data in a temporary stage of the session's current schema (it
+names the stage without a schema), so a session without one, or in another database, is first pointed at the
+sync-state schema of the destination database (USE SCHEMA)."""
 
 from __future__ import annotations
 
@@ -41,22 +47,46 @@ def _column_type(field: pa.Field) -> str:
     raise ValueError(f"Cannot stage column {field.name!r} of Arrow type {dtype} in Snowflake.")
 
 
+NO_DATABASE = ("The Snowflake destination has no database: choose one in the step's Database field or set the "
+               "Connection's Database.")
+
+
+def session_namespace(*, conn, namespace: tuple[str, str]) -> tuple[str, str]:
+    """The (database, schema) the session's unqualified names resolve in, after pointing a session that has no
+    current schema, or one in another database, at `namespace` (the destination database and its sync-state
+    schema). The driver's bulk ingest needs one for its temporary stage."""
+    with conn.cursor() as cur:
+        cur.execute(operation="SELECT CURRENT_DATABASE(), CURRENT_SCHEMA()")
+        database, schema = cur.fetchone()
+        if schema and database == namespace[0]:
+            return database, schema
+        cur.execute(operation=f"USE SCHEMA {quote_ident(name=namespace[0])}.{quote_ident(name=namespace[1])}")
+    return namespace
+
+
 @contextmanager
-def staged_table(*, conn, reader: pa.RecordBatchReader, track=None):
-    """Yield a session-local table after COPY has finished. Callers see all rows or an exception."""
+def staged_table(*, conn, reader: pa.RecordBatchReader, track=None, namespace: tuple[str, str] | None = None):
+    """Yield a session-local table after COPY has finished. Callers see all rows or an exception.
+
+    With `namespace` (database, schema), the table is named with the session's database and schema (see
+    session_namespace) instead of relying on the session having a current schema."""
     # Quote column names exactly. Snowflake bulk COPY matches names without case distinctions.
     if len({name.casefold() for name in reader.schema.names}) != len(reader.schema):
         raise ValueError("Snowflake bulk ingestion needs column names that are unique ignoring case.")
     columns = ", ".join(f"{quote_ident(name=field.name)} {_column_type(field=field)}" for field in reader.schema)
     name = f"ADBC_REPLICATE_{uuid.uuid4().hex.upper()}"
+    qualified = name
+    if namespace is not None:
+        database, schema = session_namespace(conn=conn, namespace=namespace)
+        qualified = f"{quote_ident(name=database)}.{quote_ident(name=schema)}.{name}"
     with conn.cursor() as ddl:
-        ddl.execute(operation=f"CREATE TEMPORARY TABLE {name} ({columns})")
+        ddl.execute(operation=f"CREATE TEMPORARY TABLE {qualified} ({columns})")
         try:
             with conn.cursor() as cur, (track(cursor=cur) if track else nullcontext()):
                 cur.adbc_ingest(table_name=name, data=reader, mode="append")
-            yield name
+            yield qualified
         finally:
-            ddl.execute(operation=f"DROP TABLE IF EXISTS {name}")
+            ddl.execute(operation=f"DROP TABLE IF EXISTS {qualified}")
 
 
 class SnowflakeTarget:
@@ -64,18 +94,29 @@ class SnowflakeTarget:
 
     def __init__(self, config):
         self.config = config
-        self.catalog = None
+        self.catalog: str | None = config.catalog
+        # The connection's current schema when it is in the destination database (None otherwise): where rules
+        # that name no schema write (set by connect()).
+        self.default_db_schema: str | None = None
+        # The sync-state schema: a session without a usable current schema is pointed at it for bulk ingest.
+        self.session_db_schema: str = "_adbc_replicate_hardcharger"
         # The destination is the customer's warehouse: never replace a table this replication didn't create.
         self.replace_existing_tables = config.replace_existing_tables
 
-    def connect(self):
+    def open(self):
+        """A connection as the config opens it, before anything is checked (browse)."""
         from adbc_driver_snowflake import dbapi
 
-        conn = dbapi.connect(uri=self.config.uri, db_kwargs=self.config.options, autocommit=False)
+        return dbapi.connect(uri=self.config.uri, db_kwargs=self.config.options, autocommit=False)
+
+    def connect(self):
+        conn = self.open()
         try:
-            self.catalog, schema = self.query(conn=conn, sql="SELECT CURRENT_DATABASE(), CURRENT_SCHEMA()")[0]
-            if not self.catalog or not schema:
-                raise ValueError("The Snowflake destination needs a current database and schema.")
+            database, schema = self.query(conn=conn, sql="SELECT CURRENT_DATABASE(), CURRENT_SCHEMA()")[0]
+            self.catalog = self.config.catalog or database
+            if not self.catalog:
+                raise ValueError(NO_DATABASE)
+            self.default_db_schema = schema if schema and database == self.catalog else None
             return conn
         except BaseException:
             conn.close()
@@ -86,8 +127,12 @@ class SnowflakeTarget:
 
     def state_store(self, conn, db_schema: str, replication: str | None = None):
         namespace = hashlib.sha256((replication or '').encode()).hexdigest()[:16].upper()
-        return StateStore(target=self, conn=conn, db_schema=db_schema,
+        self.session_db_schema = db_schema
+        return StateStore(target=self, conn=conn, db_schema=db_schema, catalog=self.catalog,
                           table_prefix=f"ADBC_REPLICATE_{namespace}_", timestamp_type="TIMESTAMP_TZ")
+
+    def _namespace(self) -> tuple[str, str]:
+        return self.catalog, self.session_db_schema
 
     @staticmethod
     def prepare_reader(reader, names, casts=None):
@@ -123,20 +168,24 @@ class SnowflakeTarget:
             cur.execute(operation=sql, parameters=SnowflakeTarget._parameters(values=parameters))
             return cur.fetchall()
 
-    @staticmethod
-    def qualified(db_schema: str, name: str) -> str:
-        return f"{quote_ident(name=db_schema)}.{quote_ident(name=name)}"
+    def qualified(self, db_schema: str, name: str) -> str:
+        return f"{quote_ident(name=self.catalog)}.{quote_ident(name=db_schema)}.{quote_ident(name=name)}"
+
+    def _information_schema(self) -> str:
+        return f"{quote_ident(name=self.catalog)}.INFORMATION_SCHEMA"
 
     def existing_objects(self, conn):
-        rows = self.query(conn=conn, sql="SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES")
+        rows = self.query(conn=conn, sql="SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM "
+                                         f"{self._information_schema()}.TABLES")
         return ({(schema, name) for schema, name, kind in rows if kind == "BASE TABLE"},
                 {(schema, name) for schema, name, kind in rows if kind != "BASE TABLE"})
 
     def ensure_db_schema(self, conn, db_schema: str):
         # A schema-scoped writer can use a pre-provisioned schema without CREATE SCHEMA on its database.
-        if not self.query(conn=conn, sql="SELECT 1 FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = ?",
+        if not self.query(conn=conn, sql=f"SELECT 1 FROM {self._information_schema()}.SCHEMATA WHERE SCHEMA_NAME = ?",
                           parameters=[db_schema]):
-            self.execute(conn=conn, sql=f"CREATE SCHEMA IF NOT EXISTS {quote_ident(name=db_schema)}")
+            self.execute(conn=conn, sql=f"CREATE SCHEMA IF NOT EXISTS {quote_ident(name=self.catalog)}."
+                                        f"{quote_ident(name=db_schema)}")
 
     def drop(self, conn, db_schema: str, name: str, kind: str):
         raise ValueError(f"Snowflake destination {db_schema}.{name} is a {kind}. Choose a table destination.")
@@ -145,14 +194,14 @@ class SnowflakeTarget:
         if table.upper().startswith("ADBC_REPLICATE_"):
             raise ValueError("Snowflake reserves destination names starting with ADBC_REPLICATE_ for sync state.")
         target = self.qualified(db_schema=db_schema, name=table)
-        with staged_table(conn=conn, reader=reader, track=track) as stage:
+        with staged_table(conn=conn, reader=reader, track=track, namespace=self._namespace()) as stage:
             self.execute(conn=conn, sql=f"CREATE OR REPLACE TABLE {target} COPY GRANTS AS SELECT * FROM {stage}")
 
     def stage(self, conn, db_schema: str, table: str, reader: pa.RecordBatchReader, track=None):
         # Stage all input before MERGE. Snowflake DDL commits pending DML, so cleanup must precede MERGE
         # or happen at session close. Session-local tables are never visible to concurrent runs.
         target = self.qualified(db_schema=db_schema, name=table)
-        with staged_table(conn=conn, reader=reader, track=track) as stage:
+        with staged_table(conn=conn, reader=reader, track=track, namespace=self._namespace()) as stage:
             self.execute(conn=conn, sql=f"CREATE OR REPLACE TEMPORARY TABLE {target} AS SELECT * FROM {stage}")
 
     def merge(self, conn, db_schema: str, table: str, key: list[str], staging_db_schema: str, changes: str,

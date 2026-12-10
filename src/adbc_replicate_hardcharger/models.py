@@ -34,6 +34,10 @@ class SourceObject:
 
     @property
     def qualified_name(self) -> str:
+        """DB_SCHEMA.NAME, prefixed with the catalog when a rule names one (objects[].catalog), so objects of the
+        same name in two catalogs are told apart in events, the run log and failures."""
+        if self.catalog:
+            return f"{self.catalog}.{self.db_schema}.{self.name}"
         return f"{self.db_schema}.{self.name}"
 
 
@@ -96,6 +100,19 @@ class Plan:
     # (source db_schema, name) upper-cased -> source column names upper-cased that column rules leave
     # out; a view's * EXCLUDE (...) naming one of them would otherwise fail to bind in the target.
     excluded_columns: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+    # The five maps above, per source catalog (objects[].catalog; None: the connection's own): a view resolves
+    # the names it reads in its own catalog, so translating it uses only that catalog's maps. The flat maps
+    # above hold every catalog (the last one wins when two catalogs share a name).
+    by_catalog: dict[str | None, dict[str, dict]] = field(default_factory=dict)
+
+    def view_maps(self, catalog: str | None) -> dict[str, dict]:
+        """name_map, column_types, column_names, column_renames and excluded_columns for the views of one
+        source catalog, as keyword arguments of translate_view."""
+        if not self.by_catalog:
+            return {"name_map": self.name_map, "column_types": self.column_types, "column_names": self.column_names,
+                    "column_renames": self.column_renames, "excluded_columns": self.excluded_columns}
+        return self.by_catalog.get(catalog) or {"name_map": {}, "column_types": {}, "column_names": {},
+                                                "column_renames": {}, "excluded_columns": {}}
 
 
 @dataclass

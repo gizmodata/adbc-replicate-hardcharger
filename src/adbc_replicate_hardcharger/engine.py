@@ -63,6 +63,25 @@ def unmanaged_table_message(db_schema: str, table: str) -> str:
             "replication replace it.")
 
 
+def same_source(previous: dict, task: TableTask, default_catalog: str | None) -> bool:
+    """Whether a target table's sync state was recorded for the source object `task` reads now. Sync state is
+    keyed by the target table; this keeps a state row from another source (two catalogs holding the same
+    db_schema and table names, or a rule pointed elsewhere) from being taken for this table's: its change
+    marker, fingerprint or incremental position would be someone else's. A missing catalog on either side is
+    the connection's own (`default_catalog`), compared ignoring case; state without source names (none is
+    written that way) matches."""
+    stored_schema, stored_table = previous.get("source_db_schema"), previous.get("source_table")
+    if stored_schema is not None and stored_schema != task.source.db_schema:
+        return False
+    if stored_table is not None and stored_table != task.source.name:
+        return False
+    stored_catalog = previous.get("source_catalog") or default_catalog
+    catalog = task.source.catalog or default_catalog
+    if stored_catalog is None or catalog is None:
+        return True
+    return stored_catalog.casefold() == catalog.casefold()
+
+
 def _filter_plan(plan: Plan, only: list[str]) -> Plan:
     if not only:
         return plan
@@ -86,6 +105,7 @@ class Replicator:
         self._worker_lock = threading.Lock()
         self._inflight: set = set()          # cursors with a statement running, cancelled by cancel()
         self.interrupted: str | None = None   # set by cancel(): why the run is stopping (e.g. "SIGTERM")
+        self._source_catalog: str | None = None   # the source connection's own catalog (sync-state matching)
 
     # ---- cancellation ---------------------------------------------------------------------
 
@@ -151,8 +171,36 @@ class Replicator:
         return None
 
     def build_plan(self, source_conn) -> Plan:
-        return _filter_plan(plan=build_plan(config=self.config, source=self.source, conn=source_conn),
+        return _filter_plan(plan=build_plan(config=self.config, source=self.source, conn=source_conn,
+                                            target_default_db_schema=getattr(self.target, "default_db_schema", None)),
                             only=self.options.only)
+
+    def needs_target_schema(self) -> bool:
+        """True when planning needs the destination connection's current schema: a Snowflake destination with
+        a rule that names no schema and no adbc.snowflake.sql.schema option."""
+        return (self.config.target.type == "snowflake"
+                and not self.config.target.options.get("adbc.snowflake.sql.schema")
+                and any(not rule.target_db_schema for rule in self.config.objects))
+
+    def view_definitions(self, plan: Plan, source_conn) -> dict[tuple[str | None, str, str], str]:
+        """{(catalog, db_schema, view name): definition} for every view in the plan, per source catalog, so views
+        of the same name in two catalogs don't overwrite each other."""
+        definitions: dict[tuple[str | None, str, str], str] = {}
+        for catalog in sorted({v.source.catalog for v in plan.views}, key=lambda c: c or ""):
+            in_catalog = [v.source for v in plan.views if v.source.catalog == catalog]
+            for (db_schema, name), definition in self.source.view_definitions(conn=source_conn, catalog=catalog,
+                                                                              views=in_catalog).items():
+                definitions[(catalog, db_schema, name)] = definition
+        return definitions
+
+    def source_default_catalog(self, source_conn) -> str | None:
+        """The source connection's current catalog, or None when the source can't tell."""
+        try:
+            return self.source.current_catalog(conn=source_conn)
+        except Exception:
+            with suppress(Exception):
+                source_conn.rollback()
+            return None
 
     # ---- tables ---------------------------------------------------------------------------
 
@@ -196,6 +244,8 @@ class Replicator:
                 reason = "missing in target"
             elif previous is None:
                 reason = "no sync state"
+            elif not previous.get("same_source", True):
+                reason = "the source changed (another catalog, db_schema or table)"
             elif previous["column_signature"] != signature:
                 reason = "column selection changed"
             elif marker is not None and previous["change_marker"] == marker:
@@ -479,7 +529,11 @@ class Replicator:
                                 rows=result.rows, seconds=round(result.seconds, 3), error=result.error)
 
         def run_one(task: TableTask) -> TableResult:
-            return self.sync_table(task=task, previous=table_state.get(task.target_key),
+            previous = table_state.get(task.target_key)
+            if previous is not None:
+                previous = {**previous, "same_source": same_source(
+                    previous=previous, task=task, default_catalog=self._source_catalog)}
+            return self.sync_table(task=task, previous=previous,
                                    exists_as_table=task.target_key in existing_tables,
                                    exists_as_view=task.target_key in existing_views,
                                    main_source=main_source, main_target=main_target)
@@ -509,10 +563,7 @@ class Replicator:
                                  kind="TABLE")
         target_conn.commit()
 
-        definitions: dict = {}
-        for catalog in sorted({v.source.catalog for v in plan.views}, key=lambda c: c or ""):
-            in_catalog = [v.source for v in plan.views if v.source.catalog == catalog]
-            definitions.update(self.source.view_definitions(conn=source_conn, catalog=catalog, views=in_catalog))
+        definitions = self.view_definitions(plan=plan, source_conn=source_conn)
 
         failures: dict[str, str] = {}
         statements: dict[tuple[str, str], str] = {}
@@ -527,19 +578,17 @@ class Replicator:
                                                                   target_view=view.target_view, body=override,
                                                                   target_catalog=self.target.catalog)
                     continue
-                definition = definitions.get((view.source.db_schema, view.source.name))
+                definition = definitions.get((view.source.catalog, view.source.db_schema, view.source.name))
                 if not definition:
                     raise ViewTranslationError("the source returned no definition (no privilege on it?)")
                 translate = partial(translate_view,
                     definition=definition, source_dialect=self.source.dialect,
                     view_db_schema=view.source.db_schema, target_db_schema=view.target_db_schema,
-                    target_view=view.target_view, name_map=plan.name_map, case=self.config.naming.case,
+                    target_view=view.target_view, case=self.config.naming.case,
                     source_columns=[c.name for c in view.source.columns], target_catalog=self.target.catalog,
                     pseudo_columns=self.config.views.source_pseudo_columns,
-                    time_zone=self.config.views.source_time_zone, column_types=plan.column_types,
-                    column_names=plan.column_names,
-                    functions=self.config.views.functions, column_renames=plan.column_renames,
-                    excluded_columns=plan.excluded_columns)
+                    time_zone=self.config.views.source_time_zone, functions=self.config.views.functions,
+                    **plan.view_maps(catalog=view.source.catalog))
                 statements[view.target_key] = translate()
             except Exception as e:
                 failures[name] = f"translation: {e}"
@@ -744,6 +793,7 @@ class Replicator:
                 self.emit("snapshot", f"📸 Consistent read: {snapshot_desc}", snapshot=snapshot_desc)
 
             started = time.monotonic()
+            self._source_catalog = self.source_default_catalog(source_conn=source_conn)
             self.emit("discovering", "🔍 Discovering source objects…")
             plan = self.build_plan(source_conn=source_conn)
             for warning in plan.warnings:

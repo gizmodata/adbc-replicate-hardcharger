@@ -22,6 +22,8 @@ src/adbc_replicate_hardcharger/sources/*.py   one plugin per database (base.py i
 src/adbc_replicate_hardcharger/targets/       the Hardcharger target (DuckDB SQL, partitioned ingest)
 src/adbc_replicate_hardcharger/views.py       sqlglot translation (Oracle rewrites, name re-pointing)
 src/adbc_replicate_hardcharger/state.py       sync state / run log tables in the target
+src/adbc_replicate_hardcharger/browse.py      `browse`: each side's catalogs/db_schemas as JSON (for UI pickers)
+src/adbc_replicate_hardcharger/scrub.py       credentials removed from error text by value and shape
 tests/unit                        no servers: config, views, matching, README YAML check
 tests/integration                 real Hardcharger + Oracle + PostgreSQL (docker-compose.yml): engine
                                   tests from a DuckDB file (each in a catalog attached for it), every
@@ -104,6 +106,11 @@ charts/adbc-replicate-hardcharger             Helm CronJob
 - The Snowflake source suite reads the sample share. The separate `snowflake_target` gate signs in as
   `ADBC_REPLICATE_CI` using its schema-scoped writer role, disables secondary roles, and writes only to
   its designated test schema. The writer grant is managed in the infrastructure repository.
+- The Snowflake ADBC driver's bulk ingest creates its upload stage `ADBC$BIND` without a schema, so it needs a
+  session current schema; the target qualifies its own objects with target.catalog and points a session that
+  has none (or is in another database) at the state schema with `USE SCHEMA` before staging.
+- Sync state is keyed by target table; `same_source()` ignores a state row recorded for another source
+  catalog/db_schema/table (two catalogs with the same names), so its marker/fingerprint/position isn't reused.
 - DuckDB's Arrow export silently changes TIMETZ (drops the offset), BIT and BIGNUM (internal bytes), also
   nested. `Source.lossy_type()` names such types and the planner refuses them unmasked (`lossy_duckdb_type`
   matches type names only, never STRUCT field names like `"bit"`).

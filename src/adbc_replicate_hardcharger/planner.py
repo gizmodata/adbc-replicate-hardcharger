@@ -125,7 +125,20 @@ def _watermark(task: TableTask, column: str | None) -> tuple[str | None, str | N
     return found.name, None
 
 
-def build_plan(config: ReplicationConfig, source, conn) -> Plan:
+def snowflake_schema_missing(index: int) -> str:
+    return (f"objects[{index}]: the Snowflake destination has no schema for this rule: set its destination schema "
+            "(target_db_schema), or give the Connection a schema")
+
+
+def _maps(plan: Plan, catalog: str | None) -> dict[str, dict]:
+    """The per-catalog view-translation maps of `catalog` (see Plan.by_catalog)."""
+    return plan.by_catalog.setdefault(catalog, {"name_map": {}, "column_types": {}, "column_names": {},
+                                                "column_renames": {}, "excluded_columns": {}})
+
+
+def build_plan(config: ReplicationConfig, source, conn, target_default_db_schema: str | None = None) -> Plan:
+    """`target_default_db_schema`: the Snowflake destination connection's current schema (None when it has none
+    or isn't known), the destination of rules that name none."""
     case = config.naming.case
     plan = Plan(tables=[], views=[])
     seen: set[tuple[str | None, str, str]] = set()
@@ -139,6 +152,13 @@ def build_plan(config: ReplicationConfig, source, conn) -> Plan:
     append = TablePatternSet(patterns=config.refresh.append)
     used_append: set[str] = set()
     for index, rule in enumerate(config.objects):
+        snowflake_schema = None
+        if config.target.type == "snowflake":
+            # An explicitly selected Snowflake schema is case sensitive, independent of table/column naming.
+            snowflake_schema = (rule.target_db_schema or config.target.options.get("adbc.snowflake.sql.schema")
+                                or target_default_db_schema)
+            if not snowflake_schema:
+                raise PlanError(snowflake_schema_missing(index=index))
         source.check_catalog(conn=conn, catalog=rule.catalog)
         if rule.catalog not in schema_cache:
             schema_cache[rule.catalog] = source.list_db_schemas(conn=conn, catalog=rule.catalog)
@@ -182,11 +202,8 @@ def build_plan(config: ReplicationConfig, source, conn) -> Plan:
             seen.add(ident)
             template = rule.target_db_schema or "{db_schema}"
             target_db_schema = apply_case(name=template.replace("{db_schema}", obj.db_schema), case=case)
-            if config.target.type == "snowflake":
-                # An explicitly selected Snowflake schema is case sensitive, independent of table/column naming.
-                schema = rule.target_db_schema or config.target.options.get("adbc.snowflake.sql.schema")
-                if schema:
-                    target_db_schema = schema.replace("{db_schema}", obj.db_schema)
+            if snowflake_schema:
+                target_db_schema = snowflake_schema.replace("{db_schema}", obj.db_schema)
             candidates.append((obj, role, target_db_schema, apply_case(name=obj.name, case=case)))
 
     # Resolve target-name conflicts: a copied table wins over a view of the same target name
@@ -261,9 +278,15 @@ def build_plan(config: ReplicationConfig, source, conn) -> Plan:
             renamed = {c.column.name.upper(): c.target_name for c in columns if c.renamed}
             if renamed:
                 plan.column_renames[(obj.db_schema.upper(), obj.name.upper())] = renamed
+                _maps(plan=plan, catalog=obj.catalog)["column_renames"][(obj.db_schema.upper(), obj.name.upper())] \
+                    = renamed
         plan.name_map[(obj.db_schema.upper(), obj.name.upper())] = (target_db_schema, target_name)
+        _maps(plan=plan, catalog=obj.catalog)["name_map"][(obj.db_schema.upper(), obj.name.upper())] = \
+            (target_db_schema, target_name)
         if excluded and role != "view":
             plan.excluded_columns[(obj.db_schema.upper(), obj.name.upper())] = {c.upper() for c in excluded}
+            _maps(plan=plan, catalog=obj.catalog)["excluded_columns"][(obj.db_schema.upper(), obj.name.upper())] = \
+                {c.upper() for c in excluded}
 
     if lossy:
         raise PlanError(
@@ -289,9 +312,13 @@ def build_plan(config: ReplicationConfig, source, conn) -> Plan:
     plan.views.sort(key=lambda v: (v.target_db_schema, v.target_view))
     for objects in object_cache.values():
         for obj in objects:
-            plan.column_types[(obj.db_schema.upper(), obj.name.upper())] = {
-                c.name.upper(): c.data_type for c in obj.columns}
-            plan.column_names[(obj.db_schema.upper(), obj.name.upper())] = {c.name.lower(): c.name for c in obj.columns}
+            key = (obj.db_schema.upper(), obj.name.upper())
+            types = {c.name.upper(): c.data_type for c in obj.columns}
+            names = {c.name.lower(): c.name for c in obj.columns}
+            plan.column_types[key] = types
+            plan.column_names[key] = names
+            _maps(plan=plan, catalog=obj.catalog)["column_types"][key] = types
+            _maps(plan=plan, catalog=obj.catalog)["column_names"][key] = names
     if plan.views and config.views.source_time_zone:
         warning = source.time_zone_warning(conn=conn, time_zone=config.views.source_time_zone)
         if warning:

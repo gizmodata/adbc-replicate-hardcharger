@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.5.1] - 2026-12-10
+
+### Added
+
+- `adbc-replicate-hardcharger browse --config <path> --format json`: signs in to the source and to the target,
+  each on its own and at the same time (`--timeout`, default 60 s each), and prints one JSON document with each
+  side's current catalog and db_schema and its catalogs with their db_schemas, so a UI can offer them instead
+  of having users type names. A side that fails (or doesn't answer in time) is `"ok": false` with its error,
+  credentials removed, and the other side is still listed; the command exits 0 whenever it printed the
+  document, 2 for a config that doesn't load. System catalogs (`system`, `temp`, `_hardcharger*`, internal
+  `_*`), `information_schema`, `pg_catalog` and the replication's state schema are left out; at most 500
+  catalogs and 5,000 db_schemas (`"truncated": true` when cut).
+- Snowflake destinations take `target.catalog`: the Snowflake database to write into (default: the
+  connection's current database, as before). Every table, staging table and the sync-state tables are named
+  with it and their own schema.
+- A Hardcharger source accepts `objects[].catalog` (it reads other attached catalogs as `catalog.schema.table`).
+
+### Changed
+
+- A Snowflake destination no longer needs a current schema: only a database (`target.catalog` or the
+  connection's). Without one it fails with "The Snowflake destination has no database: choose one in the
+  step's Database field or set the Connection's Database." A rule without `target_db_schema` writes to the
+  `adbc.snowflake.sql.schema` option's schema, else the connection's current schema (it used to write to a
+  schema named after the source db_schema when the option was unset); with neither, the plan refuses that
+  rule: `objects[<i>]: the Snowflake destination has no schema for this rule: set its destination schema
+  (target_db_schema), or give the Connection a schema`. A session without a current schema is pointed at the
+  sync-state schema (`USE SCHEMA`) before a bulk load, because the Snowflake driver puts its upload stage in
+  the current schema.
+- Objects read from a named catalog (`objects[].catalog`) are reported as `catalog.db_schema.name` in plans,
+  events, the run log and failures, so two catalogs' objects of the same name are told apart.
+
+### Fixed
+
+- Two catalogs holding views or tables of the same db_schema and name no longer mix: each view is translated
+  with its own catalog's definition and names, and a table's sync state is used only when it was recorded for
+  the same source catalog, db_schema and table (otherwise the table is copied whole, "the source changed"),
+  so another object's change marker, fingerprint or incremental position is never taken for its own.
+
 ## [2.5.0] - 2026-12-10
 
 ### Added

@@ -91,6 +91,11 @@ class Source(ABC):
     def list_db_schemas(self, conn, catalog: str | None) -> list[str]:
         ...
 
+    def browse_db_schemas(self, conn) -> list[str]:
+        """The connection's own catalog's db_schemas as `browse` offers them (sources that read only that
+        catalog): those planning sees, less any the database maintains itself."""
+        return self.list_db_schemas(conn=conn, catalog=None)
+
     @abstractmethod
     def list_objects(self, conn, catalog: str | None, db_schemas: list[str]) -> list[SourceObject]:
         """Tables, views and materialized views in `db_schemas`, with their columns in order."""

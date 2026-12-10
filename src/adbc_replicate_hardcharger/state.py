@@ -27,10 +27,14 @@ def to_utc(ts: datetime.datetime | None) -> datetime.datetime | None:
 
 class StateStore:
     def __init__(self, target, conn, db_schema: str, table_prefix: str = "",
-                 timestamp_type: str = "TIMESTAMPTZ") -> None:
+                 timestamp_type: str = "TIMESTAMPTZ", catalog: str | None = None) -> None:
+        """`catalog`: qualify the state tables with it too (a Snowflake destination's database), instead of
+        relying on the session's current one."""
         self.target = target
         self.conn = conn
         self.s = quote_ident(name=db_schema)
+        if catalog:
+            self.s = f"{quote_ident(name=catalog)}.{self.s}"
         self.timestamp_type = timestamp_type
         self.table_state = f"{self.s}.{table_prefix}table_state"
         self.view_state = f"{self.s}.{table_prefix}view_state"
@@ -115,10 +119,12 @@ class StateStore:
 
     def load_tables(self) -> dict[tuple[str, str], dict]:
         rows = self._query(f"SELECT db_schema_name, table_name, change_marker, fingerprint, row_count, "
-                           f"column_signature, change_token FROM {self.table_state}")
+                           f"column_signature, change_token, source_catalog, source_db_schema, source_table "
+                           f"FROM {self.table_state}")
         self.conn.commit()
         return {(r[0], r[1]): {"change_marker": to_utc(ts=r[2]), "fingerprint": r[3], "row_count": r[4],
-                               "column_signature": r[5], "change_token": r[6]} for r in rows}
+                               "column_signature": r[5], "change_token": r[6], "source_catalog": r[7],
+                               "source_db_schema": r[8], "source_table": r[9]} for r in rows}
 
     def save_table(self, task, change_marker, fingerprint: str | None, row_count: int | None,
                    column_signature: str, copied: bool, run_id: str, change_token: str | None = None) -> None:

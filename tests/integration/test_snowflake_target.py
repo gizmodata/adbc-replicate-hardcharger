@@ -165,3 +165,75 @@ def test_existing_table_is_replaced_only_when_allowed(hardcharger, destination):
                         ("TABLE_STATE", "VIEW_STATE", "RUN_LOG", "RUN_OBJECTS")]
         execute(conn=destination, statements=[f"DROP TABLE IF EXISTS {name}" for name in [target, *state_tables]])
         execute(conn=hardcharger, statements=[f'DROP SCHEMA "{source_schema}" CASCADE'])
+
+
+def test_target_catalog_without_a_connection_database_or_schema(hardcharger, destination, tmp_path):
+    """target.catalog names the database; the Connection names neither a database nor a schema, so every table, the
+    staging table and the sync state are written by name (the session is pointed at the state schema for the
+    driver's upload stage)."""
+    import hashlib
+    import json
+    import uuid
+
+    from adbc_driver_snowflake import dbapi as sf
+    from click.testing import CliRunner
+    from conftest import HARDCHARGER_PASSWORD, HARDCHARGER_URI, HARDCHARGER_USERNAME, execute
+
+    from adbc_replicate_hardcharger.cli import main
+    from adbc_replicate_hardcharger.config import parse_config
+    from adbc_replicate_hardcharger.engine import Replicator
+    from adbc_replicate_hardcharger.targets.snowflake import NO_DATABASE
+
+    database = "GIZMODATA_REPLICATION_TEST"
+    schema = "HARDCHARGER_OUT"
+    source_schema = "hc_" + uuid.uuid4().hex
+    table = "HC_CATALOG_" + uuid.uuid4().hex.upper()
+    options = snowflake_test_options(catalog=database, role="GIZMODATA_REPLICATION_CI_WRITER")
+    del options["adbc.snowflake.sql.db"]
+    with sf.connect(db_kwargs=options) as probe, probe.cursor() as cursor:
+        cursor.execute(operation="SELECT CURRENT_DATABASE(), CURRENT_SCHEMA()")
+        landing_database, _ = cursor.fetchone()
+
+    def config(**target):
+        return {"version": 1, "name": table,
+                "source": {"type": "hardcharger", "uri": HARDCHARGER_URI, "username": HARDCHARGER_USERNAME,
+                           "password": HARDCHARGER_PASSWORD},
+                "target": {"type": "snowflake", "options": options, **target},
+                "objects": [{"db_schemas": [source_schema], "tables": [table], "views": [],
+                             "target_db_schema": schema}],
+                "naming": {"case": "preserve"}, "state": {"db_schema": schema}}
+
+    # without target.catalog, the Connection's database decides: none at all is refused with the message
+    if landing_database is None:
+        with pytest.raises(ValueError) as refused:
+            Replicator(config=parse_config(data=config())).run()
+        assert str(refused.value) == NO_DATABASE
+
+    source = f'"{source_schema}"."{table}"'
+    target = f'"{database}"."{schema}"."{table}"'
+    execute(conn=hardcharger, statements=[f'CREATE SCHEMA "{source_schema}"'])
+    try:
+        execute(conn=hardcharger, statements=[f"CREATE TABLE {source} (id INTEGER)",
+                                              f"INSERT INTO {source} VALUES (1), (2)"])
+        summary = Replicator(config=parse_config(data=config(catalog=database))).run()
+        assert summary.exit_code == 0 and summary.stats["tables_copied"] == 1, summary
+        assert query(conn=destination, sql=f'SELECT "id" FROM {target} ORDER BY "id"') == [(1,), (2,)]
+        again = Replicator(config=parse_config(data=config(catalog=database))).run()
+        assert again.exit_code == 0 and again.stats["tables_skipped"] == 1, again
+
+        # browse lists the destination database's schemas (and no INFORMATION_SCHEMA)
+        path = tmp_path / "replicate.json"
+        path.write_text(data=json.dumps(obj=config(catalog=database)))
+        result = CliRunner().invoke(cli=main, args=["browse", "--config", str(path), "--format", "json"])
+        assert result.exit_code == 0, result.output
+        side = json.loads(s=result.stdout)["target"]
+        assert (side["ok"], side["type"], side["error"]) == (True, "snowflake", None), side
+        assert side["current_catalog"] == landing_database
+        [listed] = [c for c in side["catalogs"] if c["name"] == database]
+        assert schema in listed["db_schemas"] and "INFORMATION_SCHEMA" not in listed["db_schemas"]
+    finally:
+        state_prefix = "ADBC_REPLICATE_" + hashlib.sha256(table.encode()).hexdigest()[:16].upper()
+        state_tables = [f'"{database}"."{schema}".{state_prefix}_{name}' for name in
+                        ("TABLE_STATE", "VIEW_STATE", "RUN_LOG", "RUN_OBJECTS")]
+        execute(conn=destination, statements=[f"DROP TABLE IF EXISTS {name}" for name in [target, *state_tables]])
+        execute(conn=hardcharger, statements=[f'DROP SCHEMA "{source_schema}" CASCADE'])
