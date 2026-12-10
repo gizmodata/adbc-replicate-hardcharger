@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from functools import partial
 
 from . import __version__
-from .arrowutil import coalesce, counting, transform
+from .arrowutil import coalesce, counting
 from .config import ReplicationConfig
 from .events import Reporter, fmt_rows, fmt_seconds
 from .matching import TablePatternSet
@@ -25,7 +25,7 @@ from .planner import PlanError, build_plan
 from .sources import make_source
 from .state import StateStore, column_signature
 from .targets import make_target
-from .targets.hardcharger import DuplicateKeyError, is_transient
+from .targets.base import DuplicateKeyError, ExistingTableError, Target
 from .views import ViewTranslationError, create_view_sql, load_override, translate_view
 
 EXIT_OK = 0
@@ -56,6 +56,13 @@ class RunSummary:
     exit_code: int
 
 
+def unmanaged_table_message(db_schema: str, table: str) -> str:
+    return (f"{db_schema}.{table} already exists in the destination and this replication didn't create it "
+            "(it has no sync state), so it was left unchanged. Write to another schema (target_db_schema), "
+            "drop or rename the existing table, or set target.replace_existing_tables: true to let this "
+            "replication replace it.")
+
+
 def _filter_plan(plan: Plan, only: list[str]) -> Plan:
     if not only:
         return plan
@@ -72,7 +79,7 @@ class Replicator:
         self.reporter = reporter or Reporter()
         self.options = options or RunOptions()
         self.source = make_source(config=config.source)
-        self.target = make_target(config=config.target)
+        self.target: Target = make_target(config=config.target)
         self._local = threading.local()
         self._stop = threading.Event()
         self._worker_connections: list = []
@@ -175,6 +182,11 @@ class Replicator:
                        and self.options.row_limit is None and not self.options.full_refresh)
         token = self.source.change_token() if incremental and not task.watermark_column else None
         try:
+            if previous is None and exists_as_table and not self.target.replace_existing_tables:
+                # Every write below (a copy replaces, a merge needs sync state) would land on a table this
+                # replication didn't create. Refuse before reading the source.
+                raise ExistingTableError(unmanaged_table_message(db_schema=task.target_db_schema,
+                                                                 table=task.target_table))
             signature = self.signature(task=task)
             if self.options.row_limit is not None:
                 reason = f"sample of at most {self.options.row_limit:,} rows"
@@ -265,6 +277,9 @@ class Replicator:
                 task=task, sconn=sconn, tconn=tconn, exists_as_view=exists_as_view))
             return TableResult(task=task, action="copied", reason=reason, rows=rows, row_count=row_count,
                                fingerprint=fingerprint, seconds=time.monotonic() - started, change_token=token)
+        except ExistingTableError as e:
+            return TableResult(task=task, action="failed", error=f"{type(e).__name__}: {e}", refused=True,
+                               seconds=time.monotonic() - started)
         except Exception as e:
             with suppress(Exception):
                 tconn.rollback()
@@ -281,7 +296,8 @@ class Replicator:
             try:
                 return load()
             except Exception as e:
-                if attempt == retries or not is_transient(error=e) or self._stop.is_set() or self.interrupted:
+                if (attempt == retries or not self.target.is_transient(error=e)
+                        or self._stop.is_set() or self.interrupted):
                     raise
                 with suppress(Exception):
                     tconn.rollback()
@@ -340,16 +356,16 @@ class Replicator:
         (rows were deleted, or a key isn't unique), the merge is rolled back and None returned, so
         the caller copies the table whole."""
         staging = self.config.state.db_schema
-        suffix = hashlib.sha256("|".join(task.target_key).encode()).hexdigest()[:8]
+        suffix = uuid.uuid4().hex
         changes, keys = f"_changes_{suffix}", f"_keys_{suffix}"
         self._load(task=task, sql=self.source.select_sql(task=task, where=where), sconn=sconn, tconn=tconn,
-                   db_schema=staging, table=changes)
+                   db_schema=staging, table=changes, staging=True)
         detect_deletes = self.config.refresh.detect_deletes and bool(task.incremental_key)
         if detect_deletes:
             key_task = dataclasses.replace(task, columns=[c for c in task.columns
                                                           if c.target_name in task.incremental_key])
             self._load(task=key_task, sql=self.source.select_sql(task=key_task), sconn=sconn, tconn=tconn,
-                       db_schema=staging, table=keys, quiet=True)
+                       db_schema=staging, table=keys, quiet=True, staging=True)
         try:
             if not task.incremental_key:
                 merged, deleted = self.target.append(conn=tconn, db_schema=task.target_db_schema,
@@ -379,7 +395,8 @@ class Replicator:
         tconn.commit()
         return merged, deleted, int(row_count)
 
-    def _load(self, task: TableTask, sql: str, sconn, tconn, db_schema: str, table: str, quiet: bool = False) -> int:
+    def _load(self, task: TableTask, sql: str, sconn, tconn, db_schema: str, table: str,
+              quiet: bool = False, staging: bool = False) -> int:
         """Stream a source SELECT into a (new copy of a) target table, in the caller's transaction."""
         name = task.source.qualified_name
         copied = 0
@@ -398,12 +415,14 @@ class Replicator:
             self.source.prepare_cursor(cursor=cur)
             cur.execute(operation=sql)
             reader = cur.fetch_record_batch()
-            reader = transform(reader=reader, names=[c.target_name for c in task.columns],
-                               casts=self.source.arrow_casts(task=task, schema=reader.schema))
+            reader = self.target.prepare_reader(
+                reader=reader, names=[c.target_name for c in task.columns],
+                casts=self.source.arrow_casts(task=task, schema=reader.schema))
             reader = coalesce(reader=reader, max_rows=self.config.ingest.batch_rows,
                               max_bytes=self.config.ingest.batch_bytes)
             reader = counting(reader=reader, on_batch=progress)
-            self.target.ingest(conn=tconn, db_schema=db_schema, table=table, reader=reader, track=self.track)
+            ingest = self.target.stage if staging else self.target.ingest
+            ingest(conn=tconn, db_schema=db_schema, table=table, reader=reader, track=self.track)
         return copied
 
     def copy_tables(self, plan: Plan, store: StateStore, run_id: str, table_state: dict,
@@ -419,8 +438,14 @@ class Replicator:
                 self.emit("table_copied", f"  ✅ {name}: {fmt_rows(result.rows)} rows in {fmt_seconds(result.seconds)}"
                           + (f" (excluded {', '.join(task.excluded_columns)})" if task.excluded_columns else ""),
                           table=name, target=target_name, rows=result.rows, seconds=round(result.seconds, 2))
-                if self.options.row_limit is not None:
+                if self.options.row_limit is not None and self.target.replace_existing_tables:
                     store.forget_table(db_schema=task.target_db_schema, table=task.target_table)
+                elif self.options.row_limit is not None:
+                    # Keep the sampled table managed (a target that refuses unmanaged tables would refuse it
+                    # next run), with no fingerprint, marker or token, so the next run copies it whole.
+                    store.save_table(task=task, change_marker=None, fingerprint=None, row_count=None,
+                                     column_signature=self.signature(task=task), copied=True, run_id=run_id,
+                                     change_token=None)
                 else:
                     store.save_table(task=task, change_marker=self.source.change_marker(obj=task.source),
                                      fingerprint=result.fingerprint, row_count=result.row_count,
@@ -446,7 +471,8 @@ class Replicator:
             elif result.action == "failed":
                 self.emit("table_failed", f"  ❌ {name}: {result.error}", level="error", table=name,
                           target=target_name, error=result.error)
-                if self.config.on_table_error == "abort":
+                # A refused table wrote nothing, so it is no reason to stop the others.
+                if self.config.on_table_error == "abort" and not result.refused:
                     self._stop.set()
             store.record_object(run_id=run_id, kind="table", source_name=name, db_schema=task.target_db_schema,
                                 name=task.target_table, action=result.action, reason=result.reason or None,
@@ -679,7 +705,8 @@ class Replicator:
         refresh_mode = "full" if self.options.full_refresh else self.config.refresh.mode
         target_conn = self.target.connect()
         try:
-            store = StateStore(target=self.target, conn=target_conn, db_schema=self.config.state.db_schema)
+            store = self.target.state_store(conn=target_conn, db_schema=self.config.state.db_schema,
+                                            replication=self.config.name)
             store.ensure()
             store.start_run(run_id=run_id, replication=self.config.name, tool_version=__version__,
                             refresh_mode=refresh_mode, row_limit=self.options.row_limit)

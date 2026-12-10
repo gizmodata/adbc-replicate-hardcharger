@@ -71,9 +71,10 @@ packages = ["src/adbc_replicate_hardcharger"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 # Snowflake tests need credentials: run them explicitly with -m snowflake.
-addopts = "-m 'not snowflake'"
+addopts = "-m 'not snowflake and not snowflake_target'"
 markers = [
     "integration: needs the Hardcharger, Oracle and PostgreSQL test containers (see docker-compose.yml)",
+    "snowflake_target: writes temporary tables under the scoped CI role",
     "snowflake: needs ADBC_REPLICATE_HARDCHARGER_TEST_SNOWFLAKE_* credentials (CI: main pushes and release tags)",
 ]
 

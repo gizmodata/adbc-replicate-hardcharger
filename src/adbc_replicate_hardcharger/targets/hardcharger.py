@@ -13,8 +13,11 @@ from contextlib import nullcontext
 
 import pyarrow as pa
 
+from ..arrowutil import transform
 from ..config import HardchargerTarget as HardchargerConfig
 from ..sources.base import quote_ident
+from ..state import StateStore
+from .base import DuplicateKeyError
 
 # Network failures while a result streams in from the source (the source driver's message is
 # wrapped in the target's ingest error). Snowflake hands results over as chunk downloads from
@@ -53,16 +56,19 @@ QUERY_TIMEOUT_OPTION = ("hardcharger.setting.query_timeout", "adbc.hardcharger.s
                         "adbc.hardcharger.setting.hardcharger.query_timeout")
 
 
-class DuplicateKeyError(Exception):
-    """An incremental merge key isn't unique in the rows being merged."""
-
-
 class TargetCatalogError(Exception):
     """The configured target catalog doesn't exist on the server."""
 
 
 class HardchargerTarget:
     dialect = "duckdb"
+    # The destination is the replication's own server, which it may overwrite (unchanged since 1.0).
+    replace_existing_tables = True
+    prepare_reader = staticmethod(transform)
+    is_transient = staticmethod(is_transient)
+
+    def state_store(self, conn, db_schema: str, replication: str | None = None) -> StateStore:
+        return StateStore(target=self, conn=conn, db_schema=db_schema)
 
     def __init__(self, config: HardchargerConfig) -> None:
         self.config = config
@@ -181,6 +187,8 @@ class HardchargerTarget:
             rows = cur.adbc_ingest(table_name=table, data=reader, mode="replace",
                                    catalog_name=self.catalog, db_schema_name=db_schema)
         return rows
+
+    stage = ingest
 
     def merge(self, conn, db_schema: str, table: str, key: list[str], staging_db_schema: str, changes: str,
               keys: str | None) -> tuple[int, int]:

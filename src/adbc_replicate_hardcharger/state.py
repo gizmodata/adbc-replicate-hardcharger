@@ -26,10 +26,16 @@ def to_utc(ts: datetime.datetime | None) -> datetime.datetime | None:
 
 
 class StateStore:
-    def __init__(self, target, conn, db_schema: str) -> None:
+    def __init__(self, target, conn, db_schema: str, table_prefix: str = "",
+                 timestamp_type: str = "TIMESTAMPTZ") -> None:
         self.target = target
         self.conn = conn
         self.s = quote_ident(name=db_schema)
+        self.timestamp_type = timestamp_type
+        self.table_state = f"{self.s}.{table_prefix}table_state"
+        self.view_state = f"{self.s}.{table_prefix}view_state"
+        self.run_log = f"{self.s}.{table_prefix}run_log"
+        self.run_objects = f"{self.s}.{table_prefix}run_objects"
         self.db_schema = db_schema
 
     def _exec(self, sql: str, parameters: list | None = None) -> None:
@@ -39,42 +45,41 @@ class StateStore:
         return self.target.query(conn=self.conn, sql=sql, parameters=parameters)
 
     def ensure(self) -> None:
-        s = self.s
-        self._exec(f"CREATE SCHEMA IF NOT EXISTS {s}")
+        self.target.ensure_db_schema(conn=self.conn, db_schema=self.db_schema)
         self._exec(f"""
-            CREATE TABLE IF NOT EXISTS {s}.table_state (
+            CREATE TABLE IF NOT EXISTS {self.table_state} (
                 db_schema_name    VARCHAR NOT NULL,
                 table_name        VARCHAR NOT NULL,
                 source_catalog    VARCHAR,
                 source_db_schema  VARCHAR NOT NULL,
                 source_table      VARCHAR NOT NULL,
                 source_kind       VARCHAR NOT NULL,
-                change_marker     TIMESTAMPTZ,
+                change_marker     {self.timestamp_type},
                 fingerprint       VARCHAR,
                 row_count         BIGINT,
                 column_signature  VARCHAR,
-                last_copied_at    TIMESTAMPTZ,
-                last_checked_at   TIMESTAMPTZ,
+                last_copied_at    {self.timestamp_type},
+                last_checked_at   {self.timestamp_type},
                 last_run_id       VARCHAR,
                 change_token      VARCHAR
             )""")
         # added in 0.3 (incremental loads): state tables from older versions get the column
-        self._exec(f"ALTER TABLE {s}.table_state ADD COLUMN IF NOT EXISTS change_token VARCHAR")
+        self._exec(f"ALTER TABLE {self.table_state} ADD COLUMN IF NOT EXISTS change_token VARCHAR")
         self._exec(f"""
-            CREATE TABLE IF NOT EXISTS {s}.view_state (
+            CREATE TABLE IF NOT EXISTS {self.view_state} (
                 db_schema_name    VARCHAR NOT NULL,
                 view_name         VARCHAR NOT NULL,
                 definition_hash   VARCHAR NOT NULL,
-                last_created_at   TIMESTAMPTZ,
+                last_created_at   {self.timestamp_type},
                 last_run_id       VARCHAR
             )""")
         self._exec(f"""
-            CREATE TABLE IF NOT EXISTS {s}.run_log (
+            CREATE TABLE IF NOT EXISTS {self.run_log} (
                 run_id            VARCHAR NOT NULL,
                 replication       VARCHAR,
                 tool_version      VARCHAR,
-                started_at        TIMESTAMPTZ NOT NULL,
-                finished_at       TIMESTAMPTZ,
+                started_at        {self.timestamp_type} NOT NULL,
+                finished_at       {self.timestamp_type},
                 status            VARCHAR NOT NULL,
                 refresh_mode      VARCHAR,
                 row_limit         BIGINT,
@@ -91,7 +96,7 @@ class StateStore:
                 error             VARCHAR
             )""")
         self._exec(f"""
-            CREATE TABLE IF NOT EXISTS {s}.run_objects (
+            CREATE TABLE IF NOT EXISTS {self.run_objects} (
                 run_id            VARCHAR NOT NULL,
                 object_kind       VARCHAR NOT NULL,
                 source_name       VARCHAR NOT NULL,
@@ -102,7 +107,7 @@ class StateStore:
                 rows_copied       BIGINT,
                 seconds           DOUBLE,
                 error             VARCHAR,
-                finished_at       TIMESTAMPTZ
+                finished_at       {self.timestamp_type}
             )""")
         self.conn.commit()
 
@@ -110,7 +115,7 @@ class StateStore:
 
     def load_tables(self) -> dict[tuple[str, str], dict]:
         rows = self._query(f"SELECT db_schema_name, table_name, change_marker, fingerprint, row_count, "
-                           f"column_signature, change_token FROM {self.s}.table_state")
+                           f"column_signature, change_token FROM {self.table_state}")
         self.conn.commit()
         return {(r[0], r[1]): {"change_marker": to_utc(ts=r[2]), "fingerprint": r[3], "row_count": r[4],
                                "column_signature": r[5], "change_token": r[6]} for r in rows}
@@ -120,12 +125,12 @@ class StateStore:
         """Upsert one table's state (DELETE + INSERT: no key index needed on the state table)."""
         db_schema, table = task.target_key
         now = utc_now()
-        previous = self._query(f"SELECT last_copied_at FROM {self.s}.table_state "
+        previous = self._query(f"SELECT last_copied_at FROM {self.table_state} "
                                f"WHERE db_schema_name = ? AND table_name = ?", [db_schema, table])
         last_copied_at = now if copied else (to_utc(ts=previous[0][0]) if previous else None)
-        self._exec(f"DELETE FROM {self.s}.table_state WHERE db_schema_name = ? AND table_name = ?",
+        self._exec(f"DELETE FROM {self.table_state} WHERE db_schema_name = ? AND table_name = ?",
                    [db_schema, table])
-        self._exec(f"INSERT INTO {self.s}.table_state (db_schema_name, table_name, source_catalog, "
+        self._exec(f"INSERT INTO {self.table_state} (db_schema_name, table_name, source_catalog, "
                    "source_db_schema, source_table, source_kind, change_marker, fingerprint, row_count, "
                    "column_signature, last_copied_at, last_checked_at, last_run_id, change_token) "
                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -136,24 +141,24 @@ class StateStore:
 
     def forget_table(self, db_schema: str, table: str) -> None:
         """Drop a table's state, so the next run copies it in full (after a --row-limit sample)."""
-        self._exec(f"DELETE FROM {self.s}.table_state WHERE db_schema_name = ? AND table_name = ?",
+        self._exec(f"DELETE FROM {self.table_state} WHERE db_schema_name = ? AND table_name = ?",
                    [db_schema, table])
         self.conn.commit()
 
     # ---- views ----------------------------------------------------------------------------
 
     def load_views(self) -> dict[tuple[str, str], str]:
-        rows = self._query(f"SELECT db_schema_name, view_name, definition_hash FROM {self.s}.view_state")
+        rows = self._query(f"SELECT db_schema_name, view_name, definition_hash FROM {self.view_state}")
         self.conn.commit()
         return {(r[0], r[1]): r[2] for r in rows}
 
     def forget_view(self, db_schema: str, view: str) -> None:
-        self._exec(f"DELETE FROM {self.s}.view_state WHERE db_schema_name = ? AND view_name = ?", [db_schema, view])
+        self._exec(f"DELETE FROM {self.view_state} WHERE db_schema_name = ? AND view_name = ?", [db_schema, view])
         self.conn.commit()
 
     def save_view(self, db_schema: str, view: str, definition_hash: str, run_id: str) -> None:
-        self._exec(f"DELETE FROM {self.s}.view_state WHERE db_schema_name = ? AND view_name = ?", [db_schema, view])
-        self._exec(f"INSERT INTO {self.s}.view_state VALUES (?, ?, ?, ?, ?)",
+        self._exec(f"DELETE FROM {self.view_state} WHERE db_schema_name = ? AND view_name = ?", [db_schema, view])
+        self._exec(f"INSERT INTO {self.view_state} VALUES (?, ?, ?, ?, ?)",
                    [db_schema, view, definition_hash, utc_now(), run_id])
         self.conn.commit()
 
@@ -163,17 +168,17 @@ class StateStore:
                   row_limit: int | None) -> None:
         # Runs on one target must not overlap (schedule them with concurrencyPolicy: Forbid), so
         # a row still 'running' belongs to a process that died before recording its result.
-        self._exec(f"UPDATE {self.s}.run_log SET status = 'abandoned', finished_at = ?, "
+        self._exec(f"UPDATE {self.run_log} SET status = 'abandoned', finished_at = ?, "
                    f"error = 'no result recorded; the process was probably killed' WHERE status = 'running'",
                    [utc_now()])
-        self._exec(f"INSERT INTO {self.s}.run_log (run_id, replication, tool_version, started_at, status, "
+        self._exec(f"INSERT INTO {self.run_log} (run_id, replication, tool_version, started_at, status, "
                    f"refresh_mode, row_limit) VALUES (?, ?, ?, ?, 'running', ?, ?)",
                    [run_id, replication, tool_version, utc_now(), refresh_mode, row_limit])
         self.conn.commit()
 
     def finish_run(self, run_id: str, status: str, stats: dict, snapshot: str | None, error: str | None) -> None:
         self._exec(f"""
-            UPDATE {self.s}.run_log
+            UPDATE {self.run_log}
             SET finished_at = ?, status = ?, snapshot = ?, tables_total = ?, tables_copied = ?,
                 tables_skipped = ?, tables_failed = ?, rows_copied = ?, views_total = ?, views_created = ?,
                 views_skipped = ?, views_failed = ?, error = ?
@@ -187,7 +192,7 @@ class StateStore:
     def record_object(self, run_id: str, kind: str, source_name: str, db_schema: str, name: str, action: str,
                       reason: str | None = None, rows: int | None = None, seconds: float | None = None,
                       error: str | None = None) -> None:
-        self._exec(f"INSERT INTO {self.s}.run_objects VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        self._exec(f"INSERT INTO {self.run_objects} VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                    [run_id, kind, source_name, db_schema, name, action, reason, rows, seconds,
                     _clip(text=error), utc_now()])
         self.conn.commit()

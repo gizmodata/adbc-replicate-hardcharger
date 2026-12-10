@@ -182,6 +182,11 @@ def build_plan(config: ReplicationConfig, source, conn) -> Plan:
             seen.add(ident)
             template = rule.target_db_schema or "{db_schema}"
             target_db_schema = apply_case(name=template.replace("{db_schema}", obj.db_schema), case=case)
+            if config.target.type == "snowflake":
+                # An explicitly selected Snowflake schema is case sensitive, independent of table/column naming.
+                schema = rule.target_db_schema or config.target.options.get("adbc.snowflake.sql.schema")
+                if schema:
+                    target_db_schema = schema.replace("{db_schema}", obj.db_schema)
             candidates.append((obj, role, target_db_schema, apply_case(name=obj.name, case=case)))
 
     # Resolve target-name conflicts: a copied table wins over a view of the same target name

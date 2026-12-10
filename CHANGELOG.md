@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-10
+
+### Added
+
+- Copy tables to Snowflake with a full refresh, keyed incremental merge or append. The runner stages Arrow data before replacing a table and records sync state in Snowflake.
+- A Snowflake destination table that exists but has no sync state from the replication (one it didn't create) is refused instead of replaced: that table fails with `ExistingTableError` naming it, and the other tables are still copied. Set `target.replace_existing_tables: true` to allow replacing it.
+
 ## [2.4.0] - 2026-11-20
 
 ### Changed

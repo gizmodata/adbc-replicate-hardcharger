@@ -123,8 +123,22 @@ SourceConfig = Annotated[
 ]
 
 
+class SnowflakeTarget(_Model):
+    """Snowflake destination. Set database, warehouse, schema and role through driver options."""
+    type: Literal["snowflake"]
+    uri: str | None = None
+    options: dict[str, str] = Field(default_factory=dict)
+    checkpoint: Literal[False] = False
+    replace_existing_tables: bool = Field(
+        default=False,
+        description="Replace a destination table that already exists but has no sync state from this "
+                    "replication (one it didn't create). Off: such a table fails with an error and the "
+                    "other tables are still copied.",
+    )
+
+
 class HardchargerTarget(_HardchargerConnection):
-    """The Hardcharger server to load into: the only target type."""
+    """The Hardcharger server to load into: loaded over Chargewire."""
 
     type: Literal["hardcharger"] = "hardcharger"
     options: dict[str, str] = Field(default_factory=dict, description="Extra ADBC database options "
@@ -395,7 +409,7 @@ class ReplicationConfig(_Model):
     version: Literal[1] = Field(description="Config format version.")
     name: str | None = Field(default=None, description="A label for this replication, recorded in the run log.")
     source: SourceConfig
-    target: HardchargerTarget
+    target: HardchargerTarget | SnowflakeTarget
     objects: list[ObjectRule] = Field(min_length=1)
     columns: list[ColumnRule] = Field(default_factory=list)
     naming: NamingConfig = Field(default_factory=NamingConfig)
@@ -419,6 +433,12 @@ class ReplicationConfig(_Model):
 
     @model_validator(mode="after")
     def _check(self) -> ReplicationConfig:
+        if self.target.type == "snowflake" and "db_schema" not in self.state.model_fields_set:
+            schema = self.target.options.get("adbc.snowflake.sql.schema")
+            if schema:
+                self.state.db_schema = schema
+        if self.target.type == "snowflake" and any(rule.views or rule.materialize_views for rule in self.objects):
+            raise ValueError("Snowflake destinations support tables only. Set views: [] on each object rule.")
         if self.source.consistency == "serializable" and self.parallelism > 1:
             raise ValueError("consistency 'serializable' reads every table in one transaction on one "
                              "connection, so parallelism must be 1 (use consistency 'snapshot' to copy "
@@ -484,5 +504,10 @@ def load_config(path: str | Path) -> ReplicationConfig:
 def json_schema() -> dict:
     schema = ReplicationConfig.model_json_schema()
     schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
+    schema["allOf"] = [{
+        "if": {"properties": {"target": {"properties": {"type": {"const": "snowflake"}}, "required": ["type"]}}},
+        "then": {"properties": {"objects": {"items": {"required": ["views"], "properties": {
+            "views": {"maxItems": 0}, "materialize_views": {"maxItems": 0}}}}}},
+    }]
     schema["title"] = "adbc-replicate-hardcharger config"
     return schema

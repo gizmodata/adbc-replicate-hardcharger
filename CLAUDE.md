@@ -101,8 +101,9 @@ charts/adbc-replicate-hardcharger             Helm CronJob
 - An audit that runs heavy views on a small server (1 GB `memory_limit`) can OOM-kill it: DuckDB's RSS goes
   well past `memory_limit`. Reproduce heavy views locally (copy the tables to a DuckDB file, `threads=1`,
   same `memory_limit`, `/usr/bin/time -l`) instead of on a customer's server.
-- The Snowflake CI user (`ADBC_REPLICATE_CI`) has only PUBLIC: it can read the sample share and
-  use SNOWFLAKE_LEARNING_WH, nothing else. Snowflake tests must stay read-only.
+- The Snowflake source suite reads the sample share. The separate `snowflake_target` gate signs in as
+  `ADBC_REPLICATE_CI` using its schema-scoped writer role, disables secondary roles, and writes only to
+  its designated test schema. The writer grant is managed in the infrastructure repository.
 - DuckDB's Arrow export silently changes TIMETZ (drops the offset), BIT and BIGNUM (internal bytes), also
   nested. `Source.lossy_type()` names such types and the planner refuses them unmasked (`lossy_duckdb_type`
   matches type names only, never STRUCT field names like `"bit"`).
