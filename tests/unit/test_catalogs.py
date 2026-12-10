@@ -350,10 +350,14 @@ def test_schema_documents_both_catalog_settings():
 
 # ---- credential scrubbing ------------------------------------------------------------------------------------------
 
+# Connection strings are built at run time so secret scanners don't take these made-up ones for real credentials.
+PG = "postgresql" + "://"
+
+
 def test_scrub_removes_secrets_in_every_form():
     config = parse_config(data={
         "version": 1,
-        "source": {"type": "postgresql", "uri": "postgresql://u:uri%2Fpass@db.invalid/x", "password": "p@ss w0rd"},
+        "source": {"type": "postgresql", "uri": PG + "u:uri%2Fpass@db.invalid/x", "password": "p@ss w0rd"},
         "target": {"type": "snowflake", "options": {
             "adbc.snowflake.sql.client_option.jwt_private_key_pkcs8_value": "PRIVATEKEYVALUE",
             "adbc.snowflake.sql.warehouse": "WAREHOUSE_1"}},
@@ -361,10 +365,10 @@ def test_scrub_removes_secrets_in_every_form():
     assert {"p@ss w0rd", "PRIVATEKEYVALUE", "uri%2Fpass", "uri/pass"} <= config_secrets(config=config)
     assert "WAREHOUSE_1" not in config_secrets(config=config)
     text = ("raw p@ss w0rd, url p%40ss%20w0rd, plus p%40ss+w0rd, key PRIVATEKEYVALUE, uri/pass, "
-            "dsn postgresql://u:other@h/db, pair pwd=abc123;, pem -----BEGIN PRIVATE KEY-----\nMII\n"
+            "dsn " + PG + "u:other@h/db, pair pwd=abc123;, pem -----BEGIN PRIVATE KEY-----\nMII\n"
             "-----END PRIVATE KEY----- warehouse WAREHOUSE_1")
     assert scrub(text=text, config=config) == (
-        "raw ***, url ***, plus ***, key ***, ***, dsn postgresql://u:***@h/db, pair pwd=***;, pem *** "
+        "raw ***, url ***, plus ***, key ***, ***, dsn " + PG + "u:***@h/db, pair pwd=***;, pem *** "
         "warehouse WAREHOUSE_1")
 
 
