@@ -46,7 +46,7 @@ loads); this product targets Hardcharger, GizmoData's DuckDB 2.0 server, only.
 
 ## Snowflake destinations
 
-Set `target.type` to `snowflake` and supply the warehouse and role (and a default database and schema) in the Snowflake ADBC options. Set `views: []` on every object rule. Tables and columns use the configured naming case and are quoted. Use a dedicated schema and a role with warehouse usage and permission to create tables and stages. Sync state is scoped by replication name. Schedule one run at a time for each replication and give jobs writing to the same schema distinct names.
+Set `target.type` to `snowflake` and supply the warehouse and role (and a default database and schema) in the Snowflake ADBC options. Each object rule must list its `views` (`views: []` for none): Snowflake can't take a recreated view, so every view a rule selects is copied as a table (its rows), checked by fingerprint like a table. Tables and columns use the configured naming case and are quoted; `naming.case: upper` gives Snowflake's unquoted-name convention. Use a dedicated schema and a role with warehouse usage and permission to create tables and stages. Sync state is scoped by replication name. Schedule one run at a time for each replication and give jobs writing to the same schema distinct names.
 
 - **Database:** `target.catalog` names the Snowflake database to write into (as Snowflake spells it: unquoted names are upper case); every table, staging table and the sync-state tables are named with it. Default: the connection's current database. With neither, a run fails with "The Snowflake destination has no database: choose one in the step's Database field or set the Connection's Database."
 - **Schema:** a rule's `target_db_schema` is its destination schema; without it, the `adbc.snowflake.sql.schema` option's schema, else the source db_schema's name (after `naming.case`); never the session's current schema. The sync state goes to `state.db_schema` (default: the option's schema, else `_adbc_replicate_hardcharger`). The connection needs no current schema: a session without one (or in another database) is pointed at the sync-state schema before a bulk load, because the Snowflake driver puts its upload stage in the session's current schema.
@@ -61,8 +61,11 @@ target:
     adbc.snowflake.sql.role: REPLICATOR_ROLE
 objects:
   - db_schemas: [billing]
-    views: []
+    views: [V_INVOICE_TOTALS]        # copied as a table (its rows)
     target_db_schema: BILLING_RAW    # case sensitive: Snowflake schema names are used as written
+    rename_tables: {V_INVOICE_TOTALS: INVOICE_TOTALS}
+naming:
+  case: upper
 state:
   db_schema: REPLICATION_STATE
 ```
@@ -331,12 +334,19 @@ objects:
     tables: ["GL_*", ORDERS]         # only these tables from STAGING...
     views: []                        # ...and none of its views
     target_db_schema: "{db_schema}_raw"   # lands in staging_raw
+    rename_tables:                   # source name (or DB_SCHEMA.NAME) -> target name, used as written
+      ORDERS: orders_raw
 ```
 
 `target_db_schema` takes a `{db_schema}` placeholder (quote it in YAML). If two objects
 would land on the same target name, a copied **table** wins over a view — useful for
 replacing a view with a table copied from elsewhere; references to the replaced object
 inside other views are re-pointed automatically.
+
+`rename_tables` gives a selected table or view another name in the target, used exactly as written
+(`naming.case` doesn't apply). Views that read a renamed object are re-pointed to the new name. An entry
+that matches no object the rule selects fails the run. Renaming an already copied table copies it in
+full under the new name; the old table is left where it is.
 
 ### Columns: exclude, allow-list, mask, rename
 

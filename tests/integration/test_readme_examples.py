@@ -217,8 +217,9 @@ def test_choosing_what_to_replicate(oracle_examples, hardcharger, monkeypatch):
                                                  hardcharger=hardcharger, monkeypatch=monkeypatch)
     assert summary.exit_code == EXIT_OK, out
     assert {("hr", "employees"), ("hr", "badge_scans"), ("hr", "v_heavy_payroll"), ("sales_eu", "orders"),
-            ("staging_raw", "gl_entries"), ("staging_raw", "orders")} <= tables, tables
+            ("staging_raw", "gl_entries"), ("staging_raw", "orders_raw")} <= tables, tables
     assert not {t for t in tables if t[1] in ("employees_bak", "tmp_load", "scratch")}, tables
+    assert ("staging_raw", "orders") not in tables, tables      # rename_tables: ORDERS -> orders_raw
     assert ("hr", "v_staff") in views and not {v for v in views if v[0] == "staging_raw"}, views
 
 
