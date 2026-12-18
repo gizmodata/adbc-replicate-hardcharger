@@ -327,6 +327,16 @@ def test_replication_id_keeps_state_across_a_rename(hardcharger, destination):
     try:
         execute(conn=hardcharger, statements=[f"CREATE TABLE {source} (id INTEGER)",
                                               f"INSERT INTO {source} VALUES (1), (2)"])
+        found = query(conn=destination, sql="SELECT TABLE_NAME, TABLE_OWNER, CREATED, LAST_ALTERED FROM "
+                                            "GIZMODATA_REPLICATION_TEST.INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA "
+                                            f"= '{schema}' AND TABLE_NAME IN ('ADBC_REPLICATE_TABLE_STATE', "
+                                            "'ADBC_REPLICATE_VIEW_STATE', 'ADBC_REPLICATE_RUN_LOG', "
+                                            "'ADBC_REPLICATE_RUN_OBJECTS')")
+        print("shared state tables before the test:", found)
+        for name, *_ in found:
+            print(name, query(conn=destination, sql="SELECT COLUMN_NAME FROM GIZMODATA_REPLICATION_TEST."
+                                                    f"INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = '{schema}' "
+                                                    f"AND TABLE_NAME = '{name}' ORDER BY ORDINAL_POSITION"))
         before = Replicator(config=config(name=names[0])).run()          # a version without replication_id
         assert before.exit_code == 0 and before.stats["tables_copied"] == 1, before
         lost = Replicator(config=config(name=names[1])).run()            # renamed, no id: the incident
