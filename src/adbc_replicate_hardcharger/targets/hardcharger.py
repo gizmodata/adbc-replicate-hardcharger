@@ -67,7 +67,10 @@ class HardchargerTarget:
     prepare_reader = staticmethod(transform)
     is_transient = staticmethod(is_transient)
 
-    def state_store(self, conn, db_schema: str, replication: str | None = None) -> StateStore:
+    def state_store(self, conn, db_schema: str, replication: str | None = None,
+                    replication_id: str | None = None) -> StateStore:
+        # State here is keyed by the destination table alone, never by name: a rename keeps it, with or without
+        # a replication_id, so the id changes nothing on a Hardcharger destination.
         return StateStore(target=self, conn=conn, db_schema=db_schema)
 
     def __init__(self, config: HardchargerConfig) -> None:

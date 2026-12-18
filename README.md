@@ -46,7 +46,7 @@ loads); this product targets Hardcharger, GizmoData's DuckDB 2.0 server, only.
 
 ## Snowflake destinations
 
-Set `target.type` to `snowflake` and supply the warehouse and role (and a default database and schema) in the Snowflake ADBC options. Each object rule must list its `views` (`views: []` for none): Snowflake can't take a recreated view, so every view a rule selects is copied as a table (its rows), checked by fingerprint like a table. Tables and columns use the configured naming case and are quoted; `naming.case: upper` gives Snowflake's unquoted-name convention. Use a dedicated schema and a role with warehouse usage and permission to create tables and stages. Sync state is scoped by replication name. Schedule one run at a time for each replication and give jobs writing to the same schema distinct names.
+Set `target.type` to `snowflake` and supply the warehouse and role (and a default database and schema) in the Snowflake ADBC options. Each object rule must list its `views` (`views: []` for none): Snowflake can't take a recreated view, so every view a rule selects is copied as a table (its rows), checked by fingerprint like a table. Tables and columns use the configured naming case and are quoted; `naming.case: upper` gives Snowflake's unquoted-name convention. Use a dedicated schema and a role with warehouse usage and permission to create tables and stages. Set `state.replication_id` so a rename keeps the sync state (see Run history); without it, state is kept per replication name. Schedule one run at a time for each replication.
 
 - **Database:** `target.catalog` names the Snowflake database to write into (as Snowflake spells it: unquoted names are upper case); every table, staging table and the sync-state tables are named with it. Default: the connection's current database. With neither, a run fails with "The Snowflake destination has no database: choose one in the step's Database field or set the Connection's Database."
 - **Schema:** a rule's `target_db_schema` is its destination schema; without it, the `adbc.snowflake.sql.schema` option's schema, else the source db_schema's name (after `naming.case`); never the session's current schema. The sync state goes to `state.db_schema` (default: the option's schema, else `_adbc_replicate_hardcharger`). The connection needs no current schema: a session without one (or in another database) is pointed at the sync-state schema before a bulk load, because the Snowflake driver puts its upload stage in the session's current schema.
@@ -587,6 +587,7 @@ ingest:
   batch_bytes: 12582912  # ...and 12 MiB (keeps the server's insert buffers dense)
 state:
   db_schema: _adbc_replicate_hardcharger   # where sync state and the run log live in the target
+  # replication_id: orders-nightly         # a stable id: state survives renaming `name` (see Run history)
 ```
 
 ## 🗄️ Sources
@@ -867,7 +868,21 @@ helm upgrade --install erp-replication oci://ghcr.io/gizmodata/charts/adbc-repli
 
 ## 📒 Run history
 
-Everything a run does is recorded in the target's `state.db_schema` (default `_adbc_replicate_hardcharger`):
+Everything a run does is recorded in the target's `state.db_schema` (default `_adbc_replicate_hardcharger`).
+
+On a Snowflake destination, give each replication a stable `state.replication_id` (a scheduler's job or step id,
+never a display name). Without one, its state and run log are kept in tables named after a hash of `name`
+(`ADBC_REPLICATE_<hash>_TABLE_STATE`, ...), so renaming the replication starts it from empty state and the tables it
+already wrote are refused as having no sync state. With one, they go to four shared tables in the state db_schema,
+`ADBC_REPLICATE_TABLE_STATE`, `ADBC_REPLICATE_VIEW_STATE`, `ADBC_REPLICATE_RUN_LOG` and `ADBC_REPLICATE_RUN_OBJECTS`,
+in rows carrying the id: a rename keeps the state, a run reads and forgets only its own rows, and starting a run marks
+only its own unfinished runs as `abandoned`. On its first run with an id, a replication copies its rows for the
+tables and views it selects from the tables named after its current name, for each one whose state no id holds yet
+(a run-log row with status `adopted` records each takeover); a table another id keeps in sync is never taken over
+that way, so a new replication reusing an old name can't claim it. Those tables are never altered, so an older version of the tool can keep using them. Every role that
+runs replications into the same state db_schema needs INSERT, UPDATE, DELETE and SELECT on the shared tables (the
+first run creates them, owned by its role). On a Hardcharger destination the id changes nothing: state there is
+keyed by the destination table, never by name.
 
 ```sql
 -- the last runs
