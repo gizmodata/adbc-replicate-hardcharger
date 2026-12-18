@@ -155,3 +155,13 @@ def test_blank_replication_id_is_refused(paths):
 
     with pytest.raises(ConfigError, match=r"state\.replication_id: give a non-empty id"):
         config(paths=paths, name="job/step", replication_id="  ")
+
+
+def test_a_same_named_table_without_the_column_is_refused_clearly(paths):
+    execute(conn=paths["target"], statements=[f"CREATE SCHEMA IF NOT EXISTS {STATE}",
+                                              f"CREATE TABLE {SHARED['run_log']} (run_id VARCHAR, status VARCHAR)"])
+    from adbc_replicate_hardcharger.state import StateTableError
+
+    with pytest.raises(StateTableError, match=r"ADBC_REPLICATE_run_log exists in the state db_schema but isn't one "
+                                              r"of this tool's shared state tables \(it has no replication_id"):
+        run(config=config(paths=paths, name="job/step", replication_id="job-1:step"))

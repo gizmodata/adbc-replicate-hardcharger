@@ -5,6 +5,7 @@ plain SQL."""
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import json
 
@@ -13,6 +14,10 @@ from .sources.base import quote_ident
 RUN_STATUSES = ("running", "completed", "completed_with_view_errors", "failed", "abandoned")
 # A SharedStateStore's record that it took over the state kept under the replication's name (not a run).
 ADOPTED = "adopted"
+
+
+class StateTableError(RuntimeError):
+    """A state table of the expected name exists but isn't one this tool made."""
 
 
 def utc_now() -> datetime.datetime:
@@ -278,6 +283,19 @@ class SharedStateStore(StateStore):
                 source_name VARCHAR NOT NULL, db_schema_name VARCHAR NOT NULL, object_name VARCHAR NOT NULL,
                 action VARCHAR NOT NULL, reason VARCHAR, rows_copied BIGINT, seconds DOUBLE, error VARCHAR,
                 finished_at {ts})""")
+        self.conn.commit()
+        # CREATE TABLE IF NOT EXISTS keeps a table of that name that something else made: refuse one without the
+        # replication_id column rather than fail later on a statement that names it.
+        for table in (self.table_state, self.view_state, self.run_log, self.run_objects):
+            try:
+                self._query(f"SELECT replication_id FROM {table} WHERE 1 = 0")
+            except Exception as error:
+                with contextlib.suppress(Exception):
+                    self.conn.rollback()
+                raise StateTableError(
+                    f"{table} exists in the state db_schema but isn't one of this tool's shared state tables (it "
+                    "has no replication_id column). Rename or drop it, or set state.db_schema to another "
+                    f"schema. ({type(error).__name__})") from error
         self.conn.commit()
 
     # ---- taking over the state kept under the replication's name ---------------------------
