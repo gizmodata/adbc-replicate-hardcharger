@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-18
+
 ### Added
 
 - `objects[].rename_tables`: gives a selected table or view another name in the target (`{SOURCE_NAME: target_name}`,
