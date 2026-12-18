@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `objects[].rename_tables`: gives a selected table or view another name in the target (`{SOURCE_NAME: target_name}`,
+  a key may be `DB_SCHEMA.NAME`), used as written. Views that read it are re-pointed; an entry that matches no
+  selected object fails the run.
+- Snowflake destinations copy views: each view an object rule selects is copied as a table (its rows), skipped by
+  fingerprint while unchanged. Each rule must still list its `views` (`[]` for none).
+
+### Changed
+
+- The JSON Schema no longer caps a Snowflake destination's `views` and `materialize_views` at zero items; it still
+  requires `views` on each object rule.
+
 ## [2.5.1] - 2026-12-10
 
 ### Added

@@ -237,3 +237,52 @@ def test_target_catalog_without_a_connection_database_or_schema(hardcharger, des
                         ("TABLE_STATE", "VIEW_STATE", "RUN_LOG", "RUN_OBJECTS")]
         execute(conn=destination, statements=[f"DROP TABLE IF EXISTS {name}" for name in [target, *state_tables]])
         execute(conn=hardcharger, statements=[f'DROP SCHEMA "{source_schema}" CASCADE'])
+
+
+def test_view_copied_as_a_renamed_table_and_skipped_while_unchanged(hardcharger, destination):
+    """A Hardcharger view lands in Snowflake as a table (its rows), under the name rename_tables gives it; an
+    unchanged view is skipped by its fingerprint, and a change to the table under it is copied again."""
+    import hashlib
+    import uuid
+
+    from conftest import HARDCHARGER_PASSWORD, HARDCHARGER_URI, HARDCHARGER_USERNAME, execute
+
+    from adbc_replicate_hardcharger.config import parse_config
+    from adbc_replicate_hardcharger.engine import Replicator
+
+    suffix = uuid.uuid4().hex.upper()
+    source_schema = "hc_" + suffix.lower()
+    renamed = "HC_VIEW_COPY_" + suffix
+    schema = "HARDCHARGER_OUT"
+    options = snowflake_test_options(catalog="GIZMODATA_REPLICATION_TEST", role="GIZMODATA_REPLICATION_CI_WRITER")
+    options["adbc.snowflake.sql.schema"] = schema
+    config = parse_config(data={
+        "version": 1, "name": renamed, "source": {"type": "hardcharger", "uri": HARDCHARGER_URI,
+                                                  "username": HARDCHARGER_USERNAME, "password": HARDCHARGER_PASSWORD},
+        "target": {"type": "snowflake", "options": options},
+        "objects": [{"db_schemas": [source_schema], "tables": [], "views": ["v_totals"], "target_db_schema": schema,
+                     "rename_tables": {"v_totals": renamed}}],
+        "naming": {"case": "upper"}, "state": {"db_schema": schema},
+    })
+    target = f'"{schema}"."{renamed}"'
+    execute(conn=hardcharger, statements=[f'CREATE SCHEMA "{source_schema}"'])
+    try:
+        execute(conn=hardcharger, statements=[
+            f'CREATE TABLE "{source_schema}".orders (id INTEGER, amount INTEGER)',
+            f"INSERT INTO \"{source_schema}\".orders VALUES (1, 10), (2, 20)",
+            f'CREATE VIEW "{source_schema}".v_totals AS SELECT id, amount * 2 AS doubled FROM "{source_schema}".orders'])
+        first = Replicator(config=config).run()
+        assert first.exit_code == 0 and first.stats["tables_copied"] == 1, first
+        assert query(conn=destination, sql=f'SELECT "ID", "DOUBLED" FROM {target} ORDER BY "ID"') == [(1, 20), (2, 40)]
+        second = Replicator(config=config).run()
+        assert second.exit_code == 0 and second.stats["tables_copied"] == 0 and second.stats["tables_skipped"] == 1
+        execute(conn=hardcharger, statements=[f"UPDATE \"{source_schema}\".orders SET amount = 15 WHERE id = 1"])
+        third = Replicator(config=config).run()
+        assert third.exit_code == 0 and third.stats["tables_copied"] == 1, third
+        assert query(conn=destination, sql=f'SELECT "ID", "DOUBLED" FROM {target} ORDER BY "ID"') == [(1, 30), (2, 40)]
+    finally:
+        state_prefix = "ADBC_REPLICATE_" + hashlib.sha256(renamed.encode()).hexdigest()[:16].upper()
+        state_tables = [f'"{schema}".{state_prefix}_{name}' for name in
+                        ("TABLE_STATE", "VIEW_STATE", "RUN_LOG", "RUN_OBJECTS")]
+        execute(conn=destination, statements=[f"DROP TABLE IF EXISTS {name}" for name in [target, *state_tables]])
+        execute(conn=hardcharger, statements=[f'DROP SCHEMA "{source_schema}" CASCADE'])

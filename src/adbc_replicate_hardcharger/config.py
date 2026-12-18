@@ -191,17 +191,43 @@ class ObjectRule(_Model):
     tables: Patterns = Field(default_factory=lambda: ["*"], description="Tables to copy. " + _PATTERN_HELP)
     exclude_tables: Patterns = Field(default_factory=list)
     views: Patterns = Field(default_factory=lambda: ["*"],
-                            description="Views to recreate in the target. Empty list = no views.")
+                            description="Views to recreate in the target. Empty list = no views. A Snowflake "
+                                        "destination can't take a recreated view: there every view selected here "
+                                        "is copied as a table (its rows), and each rule must list views "
+                                        "explicitly ([] for none).")
     exclude_views: Patterns = Field(default_factory=list)
     materialize_views: Patterns = Field(
         default_factory=list,
         description="Views to copy as tables (their data) instead of recreating them as views.",
+    )
+    rename_tables: dict[str, str] = Field(
+        default_factory=dict,
+        description="Source table or view name -> target table name, used as written (naming.case doesn't "
+                    "apply). A key is the exact source name (case-insensitive), or DB_SCHEMA.NAME when the rule "
+                    "selects several db_schemas with that name. An entry that matches no selected object fails "
+                    "the run. Renaming an already copied table copies it in full under the new name and leaves "
+                    "the old table where it is.",
     )
     target_db_schema: str | None = Field(
         default=None,
         description="Target db_schema name; {db_schema} is replaced by the source db_schema name. "
                     "Default: the source db_schema name (after naming.case).",
     )
+
+    @field_validator("rename_tables")
+    @classmethod
+    def _check_rename_tables(cls, value: dict[str, str]) -> dict[str, str]:
+        seen: set[str] = set()
+        for source, target in value.items():
+            if not source.strip() or source.count(".") > 1:
+                raise ValueError(f"rename_tables key {source!r}: give a NAME or DB_SCHEMA.NAME")
+            if not target.strip() or "." in target:
+                raise ValueError(f"rename_tables[{source!r}] = {target!r}: give a table name, without a db_schema "
+                                 "(target_db_schema chooses the db_schema)")
+            if source.upper() in seen:
+                raise ValueError(f"rename_tables names {source!r} twice (keys match case-insensitively)")
+            seen.add(source.upper())
+        return value
 
 
 class MaskSpec(_Model):
@@ -445,8 +471,9 @@ class ReplicationConfig(_Model):
             schema = self.target.options.get("adbc.snowflake.sql.schema")
             if schema:
                 self.state.db_schema = schema
-        if self.target.type == "snowflake" and any(rule.views or rule.materialize_views for rule in self.objects):
-            raise ValueError("Snowflake destinations support tables only. Set views: [] on each object rule.")
+        if self.target.type == "snowflake" and any("views" not in rule.model_fields_set for rule in self.objects):
+            raise ValueError("A Snowflake destination copies each selected view as a table: list the views to copy "
+                             "on each object rule (views: [] for none).")
         if self.source.consistency == "serializable" and self.parallelism > 1:
             raise ValueError("consistency 'serializable' reads every table in one transaction on one "
                              "connection, so parallelism must be 1 (use consistency 'snapshot' to copy "
@@ -514,8 +541,7 @@ def json_schema() -> dict:
     schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
     schema["allOf"] = [{
         "if": {"properties": {"target": {"properties": {"type": {"const": "snowflake"}}, "required": ["type"]}}},
-        "then": {"properties": {"objects": {"items": {"required": ["views"], "properties": {
-            "views": {"maxItems": 0}, "materialize_views": {"maxItems": 0}}}}}},
+        "then": {"properties": {"objects": {"items": {"required": ["views"]}}}},
     }]
     schema["title"] = "adbc-replicate-hardcharger config"
     return schema

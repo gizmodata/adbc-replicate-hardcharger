@@ -372,6 +372,25 @@ def test_rename_columns(paths):
     assert target_query(paths=paths, sql='SELECT count(*) FROM hr.employees WHERE "SSN_Hash" LIKE \'123-%\'')[0][0] == 0
 
 
+def test_rename_tables_renames_tables_and_views_and_repoints_views(paths):
+    config = make_config(paths=paths, objects=[{"db_schemas": ["hr"], "exclude_tables": ["*_bak"],
+                                                "exclude_views": ["v_orders"],
+                                                "rename_tables": {"employees": "Staff", "hr.V_EMP": "v_people"}}])
+    summary, out = run(config=config)
+    assert summary.exit_code == EXIT_OK, out
+    tables = {r[0] for r in target_query(paths=paths, sql="SELECT table_name FROM duckdb_tables() "
+                                                          "WHERE database_name = current_database()")}
+    views = {r[0] for r in target_query(paths=paths, sql="SELECT view_name FROM duckdb_views() WHERE NOT internal "
+                                                         "AND database_name = current_database()")}
+    assert {"Staff", "dept"} <= tables and "employees" not in tables
+    assert {"v_people", "v_emp_count"} <= views and "v_emp" not in views
+    assert target_query(paths=paths, sql='SELECT count(*) FROM hr."Staff"')[0][0] == 500
+    # v_people reads the renamed table, and v_emp_count reads v_people (both re-pointed).
+    assert sorted(target_query(paths=paths, sql="SELECT * FROM hr.v_emp_count")) == [("Engineering", 250), ("Sales", 250)]
+    again, out = run(config=config)
+    assert again.exit_code == EXIT_OK and again.stats["tables_copied"] == 0, out   # sync state follows the new name
+
+
 def test_rename_of_a_missing_column_fails_the_plan(paths):
     config = make_config(paths=paths, columns=[{"tables": ["hr.employees"], "rename": {"NAEM": "x"}}])
     with pytest.raises(PlanError, match=r"columns\[0\]\.rename pattern 'NAEM'"):

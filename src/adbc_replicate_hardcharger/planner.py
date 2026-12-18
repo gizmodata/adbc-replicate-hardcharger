@@ -144,7 +144,12 @@ def build_plan(config: ReplicationConfig, source, conn) -> Plan:
     used_keys: set[str] = set()
     append = TablePatternSet(patterns=config.refresh.append)
     used_append: set[str] = set()
+    # Only a Hardcharger destination can take a recreated view: elsewhere each selected view is copied as a table.
+    views_as_tables = config.target.type != "hardcharger"
+    unused_renames: list[str] = []
     for index, rule in enumerate(config.objects):
+        renames = {source.upper(): target for source, target in rule.rename_tables.items()}
+        used_renames: set[str] = set()
         snowflake_schema = None
         if config.target.type == "snowflake":
             # An explicitly selected Snowflake schema is case sensitive, independent of table/column naming.
@@ -187,8 +192,8 @@ def build_plan(config: ReplicationConfig, source, conn) -> Plan:
                 if not views.matches(name=obj.name) or exclude_views.matches(name=obj.name):
                     continue
                 qualified = f"{obj.db_schema}.{obj.name}"
-                role = "materialize" if (materialize.matches(name=obj.name) or materialize.matches(name=qualified)) \
-                    else "view"
+                role = "materialize" if (views_as_tables or materialize.matches(name=obj.name)
+                                         or materialize.matches(name=qualified)) else "view"
             else:
                 continue
             seen.add(ident)
@@ -196,7 +201,16 @@ def build_plan(config: ReplicationConfig, source, conn) -> Plan:
             target_db_schema = apply_case(name=template.replace("{db_schema}", obj.db_schema), case=case)
             if snowflake_schema:
                 target_db_schema = snowflake_schema.replace("{db_schema}", obj.db_schema)
-            candidates.append((obj, role, target_db_schema, apply_case(name=obj.name, case=case)))
+            keys = [k for k in (f"{obj.db_schema}.{obj.name}".upper(), obj.name.upper()) if k in renames]
+            used_renames.update(keys)
+            target_name = renames[keys[0]] if keys else apply_case(name=obj.name, case=case)
+            candidates.append((obj, role, target_db_schema, target_name))
+        unused_renames.extend(f"objects[{index}].rename_tables[{source!r}]" for source in rule.rename_tables
+                              if source.upper() not in used_renames)
+
+    if unused_renames:
+        raise PlanError("rename_tables entries that match no selected table or view (check the name and the rule's "
+                        "db_schemas/tables/views):\n  - " + "\n  - ".join(unused_renames))
 
     # Resolve target-name conflicts: a copied table wins over a view of the same target name
     # (e.g. a table copied from another db_schema to replace a view that wraps it).
