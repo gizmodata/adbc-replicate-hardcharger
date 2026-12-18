@@ -747,7 +747,8 @@ class Replicator:
         target_conn = self.target.connect()
         try:
             store = self.target.state_store(conn=target_conn, db_schema=self.config.state.db_schema,
-                                            replication=self.config.name)
+                                            replication=self.config.name,
+                                            replication_id=self.config.state.replication_id)
             store.ensure()
             store.start_run(run_id=run_id, replication=self.config.name, tool_version=__version__,
                             refresh_mode=refresh_mode, row_limit=self.options.row_limit)
@@ -799,6 +800,11 @@ class Replicator:
                 if error:
                     self.emit("warning", f"⚠️  CHECKPOINT before load failed: {error}", level="warning")
 
+            adopted = store.adopt(table_keys={t.target_key for t in plan.tables},
+                                  view_keys={v.target_key for v in plan.views}, run_id=run_id)
+            if adopted:
+                self.emit("state_adopted", f"🔑 Took over {adopted} sync-state row(s) this replication kept under its "
+                          "name", rows=adopted)
             table_state = store.load_tables()
             view_state = store.load_views()
             existing_tables, existing_views = self.target.existing_objects(conn=target_conn)

@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.7.0] - 2026-12-18
+
+### Added
+
+- `state.replication_id`: a stable id for a replication. On a Snowflake destination its state and run log then go
+  to four shared tables, `ADBC_REPLICATE_TABLE_STATE`, `_VIEW_STATE`, `_RUN_LOG` and `_RUN_OBJECTS`, in rows
+  carrying the id, instead of tables named after a hash of `name`. A run reads and forgets only its own rows and
+  marks only its own unfinished runs as abandoned. Its first run with an id copies its rows for the objects it
+  selects from the tables named after its current name, for each object no id holds state for yet (recorded as an
+  `adopted` run-log row); those tables
+  are never altered, so older versions of the tool keep working beside it. On a Hardcharger destination the id
+  changes nothing. Unset, state works exactly as before.
+
+### Fixed
+
+- Renaming a replication that writes to Snowflake no longer loses its sync state, once it has a
+  `state.replication_id`. Without one, the state tables are named after a hash of `name`, so a GizmoData Cloud job
+  renamed on 2026-12-18 started from empty state and its own table was refused as "already exists ... (it has no
+  sync state)". A replication renamed before it had an id takes over the state of whatever name it runs under:
+  rename it back for one run (then rename it again), or set `target.replace_existing_tables: true` for one run.
+
 ## [2.6.0] - 2026-12-18
 
 ### Added

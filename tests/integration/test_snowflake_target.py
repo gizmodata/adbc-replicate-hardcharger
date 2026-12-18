@@ -286,3 +286,64 @@ def test_view_copied_as_a_renamed_table_and_skipped_while_unchanged(hardcharger,
                         ("TABLE_STATE", "VIEW_STATE", "RUN_LOG", "RUN_OBJECTS")]
         execute(conn=destination, statements=[f"DROP TABLE IF EXISTS {name}" for name in [target, *state_tables]])
         execute(conn=hardcharger, statements=[f'DROP SCHEMA "{source_schema}" CASCADE'])
+
+
+
+def test_replication_id_keeps_state_across_a_rename(hardcharger, destination):
+    """The 2026-12-18 incident on Snowflake itself: without an id a renamed replication's state tables are new
+    (named after the name) and its own table is refused; with state.replication_id the first run copies the
+    named tables once and a rename keeps the state."""
+    import hashlib
+    import uuid
+
+    from conftest import HARDCHARGER_PASSWORD, HARDCHARGER_URI, HARDCHARGER_USERNAME, execute
+
+    from adbc_replicate_hardcharger.config import parse_config
+    from adbc_replicate_hardcharger.engine import Replicator
+
+    source_schema = "hc_" + uuid.uuid4().hex
+    table = "HC_RENAME_" + uuid.uuid4().hex.upper()
+    schema = "HARDCHARGER_OUT"
+    step = "step-" + uuid.uuid4().hex
+    options = snowflake_test_options(catalog="GIZMODATA_REPLICATION_TEST", role="GIZMODATA_REPLICATION_CI_WRITER")
+    options["adbc.snowflake.sql.schema"] = schema
+
+    def config(name, replication_id=None):
+        state = {"db_schema": schema}
+        if replication_id:
+            state["replication_id"] = replication_id
+        return parse_config(data={
+            "version": 1, "name": name, "source": {"type": "hardcharger", "uri": HARDCHARGER_URI,
+                                                   "username": HARDCHARGER_USERNAME, "password": HARDCHARGER_PASSWORD},
+            "target": {"type": "snowflake", "options": options},
+            "objects": [{"db_schemas": [source_schema], "tables": [table], "views": [], "target_db_schema": schema}],
+            "naming": {"case": "preserve"}, "state": state,
+        })
+
+    names = [table + " old", table + " new"]
+    source = f'"{source_schema}"."{table}"'
+    target = f'"{schema}"."{table}"'
+    execute(conn=hardcharger, statements=[f'CREATE SCHEMA "{source_schema}"'])
+    try:
+        execute(conn=hardcharger, statements=[f"CREATE TABLE {source} (id INTEGER)",
+                                              f"INSERT INTO {source} VALUES (1), (2)"])
+        before = Replicator(config=config(name=names[0])).run()          # a version without replication_id
+        assert before.exit_code == 0 and before.stats["tables_copied"] == 1, before
+        lost = Replicator(config=config(name=names[1])).run()            # renamed, no id: the incident
+        assert lost.exit_code == 1 and lost.stats["tables_failed"] == 1, lost
+
+        adopted = Replicator(config=config(name=names[0], replication_id=step)).run()
+        assert adopted.exit_code == 0 and adopted.stats["tables_skipped"] == 1, adopted
+        renamed = Replicator(config=config(name=names[1], replication_id=step)).run()
+        assert renamed.exit_code == 0 and renamed.stats["tables_skipped"] == 1, renamed
+        assert query(conn=destination, sql=f'SELECT "id" FROM {target} ORDER BY "id"') == [(1,), (2,)]
+    finally:
+        prefixes = ["ADBC_REPLICATE_" + hashlib.sha256(n.encode()).hexdigest()[:16].upper() + "_" for n in names]
+        named = [f'"{schema}".{prefix}{kind}' for prefix in prefixes
+                 for kind in ("TABLE_STATE", "VIEW_STATE", "RUN_LOG", "RUN_OBJECTS")]
+        execute(conn=destination, statements=[f"DROP TABLE IF EXISTS {name}" for name in [target, *named]])
+        # the shared tables stay (other runs may use them): remove this test's rows
+        execute(conn=destination, statements=[
+            f"DELETE FROM \"{schema}\".ADBC_REPLICATE_{kind} WHERE replication_id = '{step}'"
+            for kind in ("TABLE_STATE", "VIEW_STATE", "RUN_LOG", "RUN_OBJECTS")])
+        execute(conn=hardcharger, statements=[f'DROP SCHEMA "{source_schema}" CASCADE'])

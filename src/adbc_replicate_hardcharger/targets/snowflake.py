@@ -18,7 +18,7 @@ import pyarrow as pa
 
 from ..arrowutil import transform
 from ..sources.base import quote_ident
-from ..state import StateStore
+from ..state import SharedStateStore, StateStore
 from .base import DuplicateKeyError
 from .hardcharger import is_transient
 
@@ -45,6 +45,11 @@ def _column_type(field: pa.Field) -> str:
     if types.is_timestamp(t=dtype):
         return "TIMESTAMP_TZ(9)" if dtype.tz else "TIMESTAMP_NTZ(9)"
     raise ValueError(f"Cannot stage column {field.name!r} of Arrow type {dtype} in Snowflake.")
+
+
+def legacy_namespace(*, replication: str | None) -> str:
+    """The hash that names a replication's state tables when it has no state.replication_id."""
+    return hashlib.sha256((replication or '').encode()).hexdigest()[:16].upper()
 
 
 NO_DATABASE = ("The Snowflake destination has no database: choose one in the step's Database field or set the "
@@ -125,11 +130,25 @@ class SnowflakeTarget:
     def worker_connection(self, conn):
         return self.connect()
 
-    def state_store(self, conn, db_schema: str, replication: str | None = None):
-        namespace = hashlib.sha256((replication or '').encode()).hexdigest()[:16].upper()
+    def state_store(self, conn, db_schema: str, replication: str | None = None,
+                    replication_id: str | None = None):
+        """With a state.replication_id: the shared state tables (ADBC_REPLICATE_TABLE_STATE, ...), whose rows carry
+        the id, so renaming the replication keeps its state (SharedStateStore). Without one, as before: tables of
+        its own named after a hash of its name (a Snowflake database is shared ground)."""
+        by_name = f"ADBC_REPLICATE_{legacy_namespace(replication=replication)}_"
         self.session_db_schema = db_schema
-        return StateStore(target=self, conn=conn, db_schema=db_schema, catalog=self.catalog,
-                          table_prefix=f"ADBC_REPLICATE_{namespace}_", timestamp_type="TIMESTAMP_TZ")
+        if replication_id is None:
+            return StateStore(target=self, conn=conn, db_schema=db_schema, catalog=self.catalog,
+                              table_prefix=by_name, timestamp_type="TIMESTAMP_TZ")
+        return SharedStateStore(target=self, conn=conn, db_schema=db_schema, catalog=self.catalog,
+                                replication_id=replication_id, adopt_prefix=by_name)
+
+    def state_tables(self, conn, catalog: str | None, db_schema: str) -> set[str]:
+        """The upper-cased names of the tables in the state db_schema (none when it doesn't exist yet)."""
+        database = quote_ident(name=catalog or self.catalog)
+        rows = self.query(conn=conn, sql=f"SELECT TABLE_NAME FROM {database}.INFORMATION_SCHEMA.TABLES "
+                                         "WHERE TABLE_SCHEMA = ?", parameters=[db_schema])
+        return {str(r[0]).upper() for r in rows}
 
     def _namespace(self) -> tuple[str, str]:
         return self.catalog, self.session_db_schema

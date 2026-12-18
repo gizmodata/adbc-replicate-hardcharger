@@ -417,6 +417,24 @@ class IngestConfig(_Model):
 class StateConfig(_Model):
     db_schema: str = Field(default="_adbc_replicate_hardcharger",
                            description="Target db_schema holding sync state and the run log.")
+    replication_id: str | None = Field(
+        default=None,
+        description="A stable id for this replication (e.g. a scheduler's job-step id). On a Snowflake destination "
+                    "its sync state and run log then go to the shared tables ADBC_REPLICATE_TABLE_STATE, "
+                    "_VIEW_STATE, _RUN_LOG and _RUN_OBJECTS, in rows carrying the id, instead of tables named after "
+                    "a hash of `name`: renaming the replication keeps its state. A run with an id copies its rows "
+                    "for the objects it selects from the tables named after its current name, for each object no "
+                    "id holds state for yet (those tables are left as they were). Ignored on a Hardcharger "
+                    "destination, whose state never "
+                    "depended on the name.",
+    )
+
+    @field_validator("replication_id")
+    @classmethod
+    def _check_replication_id(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("state.replication_id: give a non-empty id or leave it out")
+        return value
 
 
 class NotificationConfig(_Model):
