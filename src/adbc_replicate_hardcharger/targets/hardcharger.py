@@ -8,8 +8,9 @@ parts and all (checked by the integration tests).
 
 from __future__ import annotations
 
+import threading
 import time
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 
 import pyarrow as pa
 
@@ -42,6 +43,14 @@ def _failed_before_running(error: BaseException) -> bool:
 
 STATEMENT_RETRIES = 3
 
+# What a ROLLBACK is answered when the server rolled the transaction back before it.
+_ALREADY_ROLLED_BACK = ("no transaction is active", "the server no longer has session")
+
+# How often a load that is waiting for its source reads its session. Well under any sensible session_idle_timeout.
+KEEP_ALIVE_SECONDS = 15.0
+SESSION_ID_OPTION = "hardcharger.session.id"
+SESSION_TRANSACTION_OPTION = "hardcharger.session.transaction"     # reading it is one small request
+
 # Every name adbc-driver-hardcharger takes for an option this target sets by default: the ADBC style-guide
 # name (2.7.0 on) first, then the older ones, which still work with a deprecation warning. A user who sets
 # any of them in target.options replaces the default, which is then not sent at all: given one option
@@ -58,6 +67,140 @@ QUERY_TIMEOUT_OPTION = ("hardcharger.setting.query_timeout", "adbc.hardcharger.s
 
 class TargetCatalogError(Exception):
     """The configured target catalog doesn't exist on the server."""
+
+
+class TransactionLostError(Exception):
+    """The server ended the session a transaction was open in, so the transaction was rolled back."""
+
+
+class LazyTransactionConnection:
+    """The driver's connection with a transaction open only while there is work in it.
+
+    With autocommit off, a Chargewire session holds a transaction open for as long as it exists: a commit ends one
+    and starts the next (spec §5.2). The server ends a session that sends nothing for `session_idle_timeout`, and
+    the driver then rightly refuses to carry on, since a transaction was lost. The run's main connection sends
+    nothing while a table copies, so one long copy failed the run when it came to record the table.
+
+    Here the driver's connection stays in autocommit. The first cursor after a commit or rollback sends BEGIN, and
+    commit() and rollback() end it, so between units of work nothing is open and nothing can be lost: when the
+    server ended the session in between, the driver opens another with the same catalog and settings and sends the
+    BEGIN there. A session lost inside a transaction stays an error, and never lets the rest of that transaction
+    run on its own in the session that replaces it."""
+
+    def __init__(self, connection) -> None:
+        self._connection = connection
+        self._transaction_session: str | None = None    # the session a transaction is open in
+
+    def __getattr__(self, name: str):
+        return getattr(self._connection, name)
+
+    @property
+    def adbc_current_catalog(self) -> str:
+        return self._connection.adbc_current_catalog
+
+    @adbc_current_catalog.setter
+    def adbc_current_catalog(self, catalog: str) -> None:
+        self._connection.adbc_current_catalog = catalog
+
+    def adbc_clone(self) -> LazyTransactionConnection:
+        clone = self._connection.adbc_clone()
+        try:
+            clone.adbc_connection.set_autocommit(True)   # a clone starts with autocommit off
+        except BaseException:
+            clone.close()  # an open clone keeps its database (shared with this connection) from closing
+            raise
+        return LazyTransactionConnection(connection=clone)
+
+    def _send(self, sql: str) -> None:
+        with self._connection.cursor() as cur:
+            cur.execute(operation=sql)
+
+    def _session_id(self) -> str:
+        """The driver's current session. It knows the id, so reading it sends nothing."""
+        return self._connection.adbc_connection.get_option(key=SESSION_ID_OPTION)
+
+    def _check_session(self) -> None:
+        """Refuse to go on when the driver has replaced the session the transaction was in."""
+        if self._session_id() != self._transaction_session:
+            raise TransactionLostError("the server ended the session this transaction was open in, and rolled it back")
+
+    def begin(self) -> str:
+        """Open a transaction unless one is open. Returns the id of the session it is in."""
+        if self._transaction_session is None:
+            try:
+                self._send(sql="BEGIN")
+            except BaseException:
+                with suppress(Exception):
+                    self._send(sql="ROLLBACK")      # in case it did run and only its answer was lost
+                raise
+            self._transaction_session = self._session_id()
+        return self._transaction_session
+
+    def cursor(self, **kwargs):
+        self.begin()
+        self._check_session()
+        return self._connection.cursor(**kwargs)
+
+    def commit(self) -> None:
+        if self._transaction_session is not None:
+            self._check_session()
+            self._send(sql="COMMIT")
+            # Not reached when COMMIT fails: the rollback that follows must still reach the server.
+            self._transaction_session = None
+
+    def rollback(self) -> None:
+        if self._transaction_session is None:
+            return
+        self._transaction_session = None
+        try:
+            # Sent after a lost session too: it tells the driver that no transaction is open in the new one.
+            self._send(sql="ROLLBACK")
+        except Exception as e:
+            if not any(text in str(e) for text in _ALREADY_ROLLED_BACK):
+                raise
+
+    def close(self) -> None:
+        self._connection.close()    # ends the session, which rolls back what is open
+
+
+class SessionKeeper:
+    """Keeps a load's session from counting as idle while its transaction waits for the source.
+
+    A load can go long without sending anything: before a query's first rows, while rows too few to fill a request
+    trickle in, or between a merge's two reads. The transaction is real work there, so a lost session can't be
+    replaced; it has to stay. This thread reads the session every KEEP_ALIVE_SECONDS until the load is over, and
+    stops with the process, so the session of a run that died still ends after the timeout.
+
+    It does so over a connection of its own, attached to the session. The driver never replaces an attached session,
+    while a read on the load's own connection could be the request that finds the session gone and gets it replaced
+    unnoticed by the load. The connection opens at the first read, so a quick load never signs in twice."""
+
+    def __init__(self, attach) -> None:
+        self._attach = attach       # opens the attached connection
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="keep-session", daemon=True)
+
+    def __enter__(self) -> SessionKeeper:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._stop.set()
+        # Bounded: a read that hangs must not hold up the load (the thread is a daemon and closes after itself).
+        self._thread.join(timeout=5)
+
+    def _run(self) -> None:
+        conn = None
+        try:
+            while not self._stop.wait(timeout=KEEP_ALIVE_SECONDS):
+                # A failure is the load's to report, if it is one: when the session is gone, its next request says so.
+                with suppress(Exception):
+                    conn = conn or self._attach()
+                    conn.adbc_connection.get_option(key=SESSION_TRANSACTION_OPTION)
+        finally:
+            if conn is not None:
+                with suppress(Exception):
+                    conn.close()        # leaves the session it was attached to
 
 
 class HardchargerTarget:
@@ -89,7 +232,8 @@ class HardchargerTarget:
         if self.config.statement_timeout_seconds and not any(name in options for name in QUERY_TIMEOUT_OPTION):
             # hardcharger.query_timeout on every session this database opens (clones included)
             db_kwargs[QUERY_TIMEOUT_OPTION[0]] = str(self.config.statement_timeout_seconds)
-        return hardcharger_connect(config=self.config, autocommit=False, db_kwargs=db_kwargs)
+        return LazyTransactionConnection(
+            connection=hardcharger_connect(config=self.config, autocommit=True, db_kwargs=db_kwargs))
 
     @staticmethod
     def _use_catalog(conn, catalog: str) -> None:
@@ -102,8 +246,7 @@ class HardchargerTarget:
         conn = self._open()
         try:
             if self.catalog:
-                # Checked first: the server's refusal of an unknown catalog option inside the connection's open
-                # transaction names only the aborted transaction, not the catalog.
+                # Checked first, for an error that says what to do about it.
                 found = self.query(conn=conn, sql="SELECT count(*) FROM duckdb_databases() "
                                                   "WHERE lower(database_name) = lower(?)", parameters=[self.catalog])
                 conn.commit()
@@ -128,6 +271,19 @@ class HardchargerTarget:
             clone.close()  # an open clone keeps its database (shared with conn) from closing
             raise
         return clone
+
+    def keep_alive(self, conn) -> SessionKeeper:
+        """Open conn's transaction and keep its session in use until the `with` block ends (see SessionKeeper)."""
+        from ..sources.hardcharger import hardcharger_connect
+
+        session_id = conn.begin()
+        # Attaching applies session options (settings, tags) to the session again: leave out every option that isn't
+        # about reaching the server or signing in.
+        about_the_session = (".setting.", ".global_setting.", "_tag", ".ingest.", ".query.")
+        options = {name: value for name, value in self.config.options.items()
+                   if not any(part in name for part in about_the_session)}
+        config = self.config.model_copy(update={"options": options})
+        return SessionKeeper(attach=lambda: hardcharger_connect(config=config, autocommit=True, session_id=session_id))
 
     # ---- SQL helpers ----------------------------------------------------------------------
 

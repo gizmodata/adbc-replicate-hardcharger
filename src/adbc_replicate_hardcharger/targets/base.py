@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from typing import Protocol
 
 import pyarrow as pa
@@ -24,6 +25,8 @@ class Target(Protocol):
 
     def connect(self): ...
     def worker_connection(self, conn): ...
+    # Keeps conn's session alive while a load on it waits for the source
+    def keep_alive(self, conn) -> AbstractContextManager: ...
     def state_store(self, conn, db_schema: str, replication: str | None = None,
                     replication_id: str | None = None) -> StateStore: ...
     def is_transient(self, error: BaseException | str) -> bool: ...

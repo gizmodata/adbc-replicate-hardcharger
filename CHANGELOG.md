@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A run no longer fails when the Hardcharger server ends idle sessions (`session_idle_timeout`) while a table copies.
+  The main connection, which records each table and creates the views, had autocommit off, which the server counts as
+  an open transaction even right after a commit: once a copy outlasted the timeout with no other table finishing, the
+  run failed when it came to record the table, although its data was committed. The target connections now have a
+  transaction open only while there is work in it, so a session lost in between is replaced without losing anything.
+  One lost inside a transaction is still an error, and nothing of that transaction is committed.
+- A load that waits for its source for longer than that timeout (a query slow to return its first rows, a merge
+  between its two reads) keeps its session: once a load has run for 15 seconds, a second connection to the same
+  session reads its state every 15 seconds until the load ends.
+
 ## [2.7.0] - 2026-12-18
 
 ### Added

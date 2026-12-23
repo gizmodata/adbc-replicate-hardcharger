@@ -336,7 +336,8 @@ class Replicator:
         retries, wait = self.config.ingest.retries, self.config.ingest.retry_wait_seconds
         for attempt in range(retries + 1):
             try:
-                return load()
+                with self.target.keep_alive(conn=tconn):
+                    return load()
             except Exception as e:
                 if (attempt == retries or not self.target.is_transient(error=e)
                         or self._stop.is_set() or self.interrupted):

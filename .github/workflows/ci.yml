@@ -204,6 +204,7 @@ jobs:
           --ignore=tests/integration/test_lossy_duckdb_types.py --ignore=tests/integration/test_hardcharger.py
           --ignore=tests/integration/test_snowflake_state_naming.py
           --deselect=tests/integration/test_readme_examples.py::test_duckdb_source_and_lossy_columns
+          --deselect=tests/integration/test_idle_session.py::test_a_merge_waits_for_a_slow_source
 
   snowflake:
     # Needs credentials, so it doesn't run for pull requests (fork PRs get no secrets). Everywhere

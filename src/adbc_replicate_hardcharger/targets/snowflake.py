@@ -130,6 +130,9 @@ class SnowflakeTarget:
     def worker_connection(self, conn):
         return self.connect()
 
+    def keep_alive(self, conn):
+        return nullcontext()    # Snowflake ends a session after hours without a statement, not minutes
+
     def state_store(self, conn, db_schema: str, replication: str | None = None,
                     replication_id: str | None = None):
         """With a state.replication_id: the shared state tables (ADBC_REPLICATE_TABLE_STATE, ...), whose rows carry

@@ -11,13 +11,13 @@ from ..config import HardchargerSource as HardchargerConfig
 from .duckdb import DuckDBSource
 
 
-def hardcharger_connect(config, autocommit: bool, db_kwargs: dict[str, str] | None = None):
-    """A DB-API connection to Hardcharger for a source or target config."""
+def hardcharger_connect(config, autocommit: bool, db_kwargs: dict[str, str] | None = None, **kwargs):
+    """A DB-API connection to Hardcharger for a source or target config. `kwargs` go to the driver's connect()."""
     from adbc_driver_hardcharger import dbapi as hardcharger
 
     return hardcharger.connect(uri=config.uri, username=config.username, password=config.password,
                                tls_skip_verify=config.tls_skip_verify, tls_root_certs=config.tls_root_certs,
-                               db_kwargs={**(db_kwargs or {}), **config.options}, autocommit=autocommit)
+                               db_kwargs={**(db_kwargs or {}), **config.options}, autocommit=autocommit, **kwargs)
 
 
 class HardchargerSource(DuckDBSource):

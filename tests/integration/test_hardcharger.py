@@ -470,12 +470,9 @@ def test_statement_timeout_survives_a_replaced_session(hardcharger, prefix):
                                          headers={"Authorization": f"Bearer {conn.access_token}"})
         with urllib.request.urlopen(url=request, timeout=10) as response:
             assert response.status == 204
-        # Target sessions never autocommit, so the statement that finds the session gone fails with its
-        # transaction (it must not run again on its own in the new session); the next one runs there.
-        with pytest.raises(Exception, match="the open transaction that lived in it is gone"):
-            query(conn=conn, sql=setting)
-        assert conn.session_id != old
+        # Nothing was open after the commit, so the next transaction simply begins in the replacement.
         assert query(conn=conn, sql=setting) == [("7",)]
+        assert conn.session_id != old
     finally:
         conn.close()
 
@@ -543,11 +540,16 @@ def test_target_catalog_survives_a_replaced_session(hardcharger, prefix):
                 assert query(conn=c, sql="SELECT current_database()") == [(name,)]
                 c.commit()
                 old = _end_session_from_outside(conn=c)
-                # Target sessions never autocommit: the statement that finds the session gone fails with its
-                # transaction; the next one runs in the replacement, which must be in the target's catalog.
+                # Nothing was open after the commit: the next transaction begins in the replacement, which must be
+                # in the target's catalog.
+                assert query(conn=c, sql="SELECT current_database()") == [(name,)]
+                assert _session_id(conn=c) != old
+                # That transaction is open now. A session lost with one fails the statement that finds out (it must
+                # not run again on its own in the new session), and the next transaction is in the catalog again.
+                _end_session_from_outside(conn=c)
                 with pytest.raises(Exception, match="the open transaction that lived in it is gone"):
                     query(conn=c, sql="SELECT current_database()")
-                assert _session_id(conn=c) != old
+                c.rollback()
                 assert query(conn=c, sql="SELECT current_database()") == [(name,)]
         finally:
             clone.close()
