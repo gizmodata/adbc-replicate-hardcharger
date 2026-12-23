@@ -70,14 +70,14 @@ def test_json_schema_has_hardcharger():
     assert "HardchargerSource" in text and "HardchargerTarget" in text and "ingest_parts" in text
 
 
-def test_target_connects_without_autocommit_and_with_ingest_parts(driver):
+def test_target_connects_with_autocommit_and_ingest_parts(driver):
     target = make_target(config=config(target={
         "type": "hardcharger", "uri": "hardcharger://db.example.com:4433", "username": "loader", "password": "pw",
         "tls_root_certs": "/etc/ca.pem", "ingest_parts": 3, "options": {"hardcharger.query.result_partitions": "1"}}
     ).target)
     target._open()
     assert driver == [{"uri": "hardcharger://db.example.com:4433", "username": "loader", "password": "pw",
-                       "tls_skip_verify": False, "tls_root_certs": "/etc/ca.pem", "autocommit": False,
+                       "tls_skip_verify": False, "tls_root_certs": "/etc/ca.pem", "autocommit": True,
                        "db_kwargs": {"hardcharger.ingest.parts": "3",
                                      "hardcharger.setting.query_timeout": "3600",   # the default
                                      "hardcharger.query.result_partitions": "1"}}]

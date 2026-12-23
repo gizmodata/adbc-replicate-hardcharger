@@ -795,6 +795,11 @@ target:
   `adbc.hardcharger.*` and `adbc.chargewire.*`, still work, with a deprecation line on stderr). A GizmoData
   Cloud cluster that stopped itself starts again when a run connects, and the driver waits up to 600 s for
   it; set `hardcharger.retry.resume_timeout_seconds` (seconds; `"0"` fails at once) in `options` to change that.
+- **Idle sessions.** A server with a `session_idle_timeout` ends sessions that send nothing for that long. A run
+  survives it: its connections hold a transaction only while there is work in it, so a session ended in between is
+  replaced, and a load that waits for a slow source reads its session every 15 seconds to keep it (so set the timeout
+  to a minute or more). A Hardcharger source read with `consistency: serializable` is kept the same way for the whole
+  run. When the run's process dies, its sessions end after the timeout like any other.
 - **Loads.** Each table's rows go up as `ingest_parts` parts at once, each over its own connection
   (Chargewire partitioned ingest), into the run's target transaction like any other statement: readers
   keep the previous copy until it commits, and a failed or interrupted load rolls back, parts and all.
@@ -912,7 +917,8 @@ pytest tests/integration -m integration    # real servers; an unreachable server
 Until adbc-driver-hardcharger is on PyPI, install it from its repository (`pip install
 <hardcharger-adbc>/python`, with the library built by its `scripts/build_lib.sh`) before the editable
 install. The integration tests' Hardcharger server is `ADBC_REPLICATE_HARDCHARGER_TEST_URI` (default
-`hardcharger://127.0.0.1:31387?tls=false`, the `hardcharger` service of `docker-compose.yml`), with
+`hardcharger://127.0.0.1:31387?tls=false`, the `hardcharger` service of `docker-compose.yml`), and
+`ADBC_REPLICATE_HARDCHARGER_TEST_IDLE_URI` is one that ends sessions idle for 5 s (port 31388, `hardcharger-idle`), both with
 `ADBC_REPLICATE_HARDCHARGER_TEST_USERNAME` / `_PASSWORD`; the sources have `..._TEST_ORACLE_*` and
 `..._TEST_POSTGRES_*` variables of their own.
 

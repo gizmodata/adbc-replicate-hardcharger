@@ -10,6 +10,16 @@ services:
       HARDCHARGER_ADMIN_PASSWORD: hardcharger
       HARDCHARGER_DATABASE: /tmp/target.duckdb
 
+  # The same server, ending idle sessions after 5 s (tests/integration/test_idle_session.py)
+  hardcharger-idle:
+    image: ghcr.io/gizmodata/hardcharger:main
+    ports: ["127.0.0.1:31388:31337"]
+    environment:
+      HARDCHARGER_ADMIN_USERNAME: hardcharger
+      HARDCHARGER_ADMIN_PASSWORD: hardcharger
+      HARDCHARGER_DATABASE: /tmp/target.duckdb
+      HARDCHARGER_SESSION_IDLE_TIMEOUT: "5"
+
   oracle:
     image: gvenzl/oracle-free:23-slim-faststart
     ports: ["15211:1521"]

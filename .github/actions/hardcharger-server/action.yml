@@ -1,7 +1,8 @@
 name: Hardcharger server
 description: >-
   Pull a Hardcharger image with the workflow's GITHUB_TOKEN and start the test server on
-  127.0.0.1:31387 (plain HTTP, admin hardcharger/hardcharger). Fails, with the fix, when the pull is denied.
+  127.0.0.1:31387, and one that ends sessions idle for 5 s on 127.0.0.1:31388 (plain HTTP, admin
+  hardcharger/hardcharger). Fails, with the fix, when the pull is denied.
 inputs:
   image:
     description: The Hardcharger image
@@ -25,4 +26,7 @@ runs:
         docker run -d --name hardcharger -p 127.0.0.1:31387:31337 \
           -e HARDCHARGER_ADMIN_USERNAME=hardcharger -e HARDCHARGER_ADMIN_PASSWORD=hardcharger \
           -e HARDCHARGER_DATABASE=/tmp/target.duckdb "$IMAGE"
+        docker run -d --name hardcharger-idle -p 127.0.0.1:31388:31337 \
+          -e HARDCHARGER_ADMIN_USERNAME=hardcharger -e HARDCHARGER_ADMIN_PASSWORD=hardcharger \
+          -e HARDCHARGER_DATABASE=/tmp/target.duckdb -e HARDCHARGER_SESSION_IDLE_TIMEOUT=5 "$IMAGE"
         docker run --rm "$IMAGE" --version

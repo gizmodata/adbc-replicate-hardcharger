@@ -27,6 +27,8 @@ POSTGRES_PASSWORD = os.getenv("ADBC_REPLICATE_HARDCHARGER_TEST_POSTGRES_PASSWORD
 HARDCHARGER_URI = os.getenv("ADBC_REPLICATE_HARDCHARGER_TEST_URI", "hardcharger://127.0.0.1:31387?tls=false")
 HARDCHARGER_USERNAME = os.getenv("ADBC_REPLICATE_HARDCHARGER_TEST_USERNAME", "hardcharger")
 HARDCHARGER_PASSWORD = os.getenv("ADBC_REPLICATE_HARDCHARGER_TEST_PASSWORD", "hardcharger")
+# The same server with session_idle_timeout 5 s (test_idle_session.py)
+HARDCHARGER_IDLE_URI = os.getenv("ADBC_REPLICATE_HARDCHARGER_TEST_IDLE_URI", "hardcharger://127.0.0.1:31388?tls=false")
 WAIT_SECONDS = int(os.getenv("ADBC_REPLICATE_HARDCHARGER_TEST_WAIT_SECONDS", "180"))
 
 
@@ -44,10 +46,16 @@ def _wait(name: str, connect):
                 pytrace=False)
 
 
-def hardcharger_connect(autocommit=True):
+def hardcharger_connect(autocommit=True, uri=HARDCHARGER_URI):
     from adbc_driver_hardcharger import dbapi as hardcharger
-    return hardcharger.connect(uri=HARDCHARGER_URI, username=HARDCHARGER_USERNAME, password=HARDCHARGER_PASSWORD,
+    return hardcharger.connect(uri=uri, username=HARDCHARGER_USERNAME, password=HARDCHARGER_PASSWORD,
                                autocommit=autocommit)
+
+
+def idle_connect():
+    """The server that ends sessions idle for 5 s."""
+    return _wait(name="Hardcharger (idle timeout)", connect=lambda: _probe(
+        connect=lambda: hardcharger_connect(uri=HARDCHARGER_IDLE_URI), sql="SELECT 1"))
 
 
 def oracle_connect(username=ORACLE_USERNAME, password=ORACLE_PASSWORD, autocommit=True):
@@ -217,6 +225,10 @@ def prefix():
 def hardcharger_target(**extra) -> dict:
     return {"type": "hardcharger", "uri": HARDCHARGER_URI, "username": HARDCHARGER_USERNAME,
             "password": HARDCHARGER_PASSWORD, **extra}
+
+
+def idle_target(**extra) -> dict:
+    return {**hardcharger_target(**extra), "uri": HARDCHARGER_IDLE_URI}
 
 
 def hardcharger_source(**extra) -> dict:

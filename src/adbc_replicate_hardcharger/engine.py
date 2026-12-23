@@ -10,7 +10,7 @@ import hashlib
 import threading
 import time
 import uuid
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import partial
 
@@ -105,6 +105,7 @@ class Replicator:
         self._worker_lock = threading.Lock()
         self._inflight: set = set()          # cursors with a statement running, cancelled by cancel()
         self.interrupted: str | None = None   # set by cancel(): why the run is stopping (e.g. "SIGTERM")
+        self._keep_alive_warned = False
         self._source_catalog: str | None = None   # the source connection's own catalog (sync-state matching)
 
     # ---- cancellation ---------------------------------------------------------------------
@@ -330,13 +331,24 @@ class Replicator:
             return TableResult(task=task, action="failed", error=error + (f" — hint: {hint}" if hint else ""),
                                seconds=time.monotonic() - started)
 
+    def _keep_alive_failed(self, error: BaseException) -> None:
+        """Said once a run: the loads that need no keep-alive carry on, and one that did fails later."""
+        if self._keep_alive_warned:
+            return
+        self._keep_alive_warned = True
+        first_line = (str(error).splitlines() or [""])[0]
+        self.emit("keep_alive_failed", "⚠️  The keep-alive of a waiting session failed, so a wait longer than the "
+                  f"server's session_idle_timeout can fail the run: {type(error).__name__}: {first_line}",
+                  level="warning", error=f"{type(error).__name__}: {error}")
+
     def _with_retries(self, task: TableTask, tconn, load):
         """Re-run a load that failed on a transient connection error. Safe to repeat: a copy or a
         merge is one target transaction, and the source re-reads at the same snapshot."""
         retries, wait = self.config.ingest.retries, self.config.ingest.retry_wait_seconds
         for attempt in range(retries + 1):
             try:
-                return load()
+                with self.target.keep_alive(conn=tconn, on_failure=self._keep_alive_failed):
+                    return load()
             except Exception as e:
                 if (attempt == retries or not self.target.is_transient(error=e)
                         or self._stop.is_set() or self.interrupted):
@@ -659,7 +671,9 @@ class Replicator:
                           f"({failures[name].splitlines()[0][:200]})", view=name)
                 try:
                     # On the main connections: worker connections are closed by now.
-                    rows = self._copy(task=view.columns_task, sconn=source_conn, tconn=target_conn, exists_as_view=True)
+                    with self.target.keep_alive(conn=target_conn, on_failure=self._keep_alive_failed):
+                        rows = self._copy(task=view.columns_task, sconn=source_conn, tconn=target_conn,
+                                          exists_as_view=True)
                 except Exception as e:
                     with suppress(Exception):
                         target_conn.rollback()
@@ -779,8 +793,10 @@ class Replicator:
 
     def _run(self, run_id: str, store: StateStore, target_conn, stats: dict) -> RunSummary:
         source_conn = self.source.connect()
+        kept = ExitStack()
         try:
             snapshot_desc = self.start_consistency(conn=source_conn)
+            kept.enter_context(self.source.keep_alive(conn=source_conn, on_failure=self._keep_alive_failed))
             if snapshot_desc:
                 stats["snapshot"] = snapshot_desc
                 self.emit("snapshot", f"📸 Consistent read: {snapshot_desc}", snapshot=snapshot_desc)
@@ -868,6 +884,7 @@ class Replicator:
                 if error:
                     self.emit("warning", f"⚠️  CHECKPOINT after load failed: {error}", level="warning")
         finally:
+            kept.close()
             with suppress(Exception):
                 source_conn.rollback()
             with suppress(Exception):

@@ -1,6 +1,8 @@
 """Catalogs: objects[].catalog on a cross-catalog source (names, plan maps and sync state kept apart per catalog),
 and a Snowflake destination's database (target.catalog) and schema rules."""
 
+from contextlib import nullcontext
+
 import pytest
 
 from adbc_replicate_hardcharger.config import json_schema, parse_config
@@ -147,6 +149,7 @@ def test_state_of_another_source_forces_a_whole_copy():
 
     replicator.source = _Source()
     replicator._copy = lambda task, sconn, tconn, exists_as_view: 7
+    replicator.target.keep_alive = lambda **_: nullcontext()      # there is no connection here
     task = _task(catalog="other_db")
     previous = {"column_signature": replicator.signature(task=task), "change_marker": "marker", "fingerprint": None,
                 "row_count": 7, "change_token": None}

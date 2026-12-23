@@ -9,12 +9,13 @@ parts and all (checked by the integration tests).
 from __future__ import annotations
 
 import time
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 
 import pyarrow as pa
 
 from ..arrowutil import transform
 from ..config import HardchargerTarget as HardchargerConfig
+from ..keepalive import SESSION_ID_OPTION, SessionKeeper, keep_session
 from ..sources.base import quote_ident
 from ..state import StateStore
 from .base import DuplicateKeyError
@@ -42,6 +43,13 @@ def _failed_before_running(error: BaseException) -> bool:
 
 STATEMENT_RETRIES = 3
 
+# What a ROLLBACK is answered when the server rolled the transaction back before it.
+_ALREADY_ROLLED_BACK = ("no transaction is active", "the server no longer has session")
+
+# Why a BEGIN is refused although nothing of ours is open: the driver can't tell whether the session that ended had a
+# transaction (a new connection it never ran a statement on), or an earlier ROLLBACK never reached the server.
+_NOTHING_WAS_OPEN = ("the server no longer has session", "cannot start a transaction within a transaction")
+
 # Every name adbc-driver-hardcharger takes for an option this target sets by default: the ADBC style-guide
 # name (2.7.0 on) first, then the older ones, which still work with a deprecation warning. A user who sets
 # any of them in target.options replaces the default, which is then not sent at all: given one option
@@ -58,6 +66,131 @@ QUERY_TIMEOUT_OPTION = ("hardcharger.setting.query_timeout", "adbc.hardcharger.s
 
 class TargetCatalogError(Exception):
     """The configured target catalog doesn't exist on the server."""
+
+
+class TransactionLostError(Exception):
+    """The server ended the session a transaction was open in, so the transaction was rolled back."""
+
+
+class TransactionCursor:
+    """The driver's cursor. Each statement joins the connection's transaction, or is refused when that was lost: also
+    one that follows, on the same cursor, the statement that found the session gone."""
+
+    def __init__(self, connection: LazyTransactionConnection, cursor) -> None:
+        self._connection = connection
+        self._cursor = cursor
+
+    def __getattr__(self, name: str):
+        return getattr(self._cursor, name)
+
+    def __enter__(self) -> TransactionCursor:
+        self._cursor.__enter__()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._cursor.__exit__(*exc)
+
+    def execute(self, *args, **kwargs):
+        self._connection.join_transaction()
+        return self._cursor.execute(*args, **kwargs)
+
+    def adbc_ingest(self, *args, **kwargs):
+        self._connection.join_transaction()
+        return self._cursor.adbc_ingest(*args, **kwargs)
+
+
+class LazyTransactionConnection:
+    """The driver's connection with a transaction open only while there is work in it.
+
+    With autocommit off, a Chargewire session holds a transaction open for as long as it exists: a commit ends one
+    and starts the next (spec §5.2). The server ends a session that sends nothing for `session_idle_timeout`, and
+    the driver then rightly refuses to carry on, since a transaction was lost. The run's main connection sends
+    nothing while a table copies, so one long copy failed the run when it came to record the table.
+
+    Here the driver's connection stays in autocommit. The first statement after a commit or rollback sends BEGIN, and
+    commit() and rollback() end it, so between units of work nothing is open and nothing can be lost: when the
+    server ended the session in between, the driver opens another with the same catalog and settings and sends the
+    BEGIN there. A session lost inside a transaction stays an error, and never lets the rest of that transaction
+    run on its own in the session that replaces it."""
+
+    def __init__(self, connection) -> None:
+        self._connection = connection
+        self._transaction_session: str | None = None    # the session a transaction is open in
+
+    def __getattr__(self, name: str):
+        return getattr(self._connection, name)
+
+    @property
+    def adbc_current_catalog(self) -> str:
+        return self._connection.adbc_current_catalog
+
+    @adbc_current_catalog.setter
+    def adbc_current_catalog(self, catalog: str) -> None:
+        self._connection.adbc_current_catalog = catalog
+
+    def adbc_clone(self) -> LazyTransactionConnection:
+        clone = self._connection.adbc_clone()
+        try:
+            clone.adbc_connection.set_autocommit(True)   # a clone starts with autocommit off
+        except BaseException:
+            clone.close()  # an open clone keeps its database (shared with this connection) from closing
+            raise
+        return LazyTransactionConnection(connection=clone)
+
+    def _send(self, sql: str) -> None:
+        with self._connection.cursor() as cur:
+            cur.execute(operation=sql)
+
+    def _session_id(self) -> str:
+        """The driver's current session. It knows the id, so reading it sends nothing."""
+        return self._connection.adbc_connection.get_option(key=SESSION_ID_OPTION)
+
+    def _check_session(self) -> None:
+        """Refuse to go on when the driver has replaced the session the transaction was in."""
+        if self._session_id() != self._transaction_session:
+            raise TransactionLostError("the server ended the session this transaction was open in, and rolled it back")
+
+    def begin(self) -> str:
+        """Open a transaction unless one is open. Returns the id of the session it is in."""
+        if self._transaction_session is None:
+            try:
+                self._send(sql="BEGIN")
+            except BaseException as e:
+                with suppress(Exception):
+                    self._send(sql="ROLLBACK")      # in case it did run and only its answer was lost
+                if not any(text in str(e) for text in _NOTHING_WAS_OPEN):
+                    raise
+                self._send(sql="BEGIN")             # once more: no work of ours can have been lost
+            self._transaction_session = self._session_id()
+        return self._transaction_session
+
+    def join_transaction(self) -> None:
+        self.begin()
+        self._check_session()
+
+    def cursor(self, **kwargs) -> TransactionCursor:
+        return TransactionCursor(connection=self, cursor=self._connection.cursor(**kwargs))
+
+    def commit(self) -> None:
+        if self._transaction_session is not None:
+            self._check_session()
+            self._send(sql="COMMIT")
+            # Not reached when COMMIT fails: the rollback that follows must still reach the server.
+            self._transaction_session = None
+
+    def rollback(self) -> None:
+        if self._transaction_session is None:
+            return
+        self._transaction_session = None
+        try:
+            # Sent after a lost session too: it tells the driver that no transaction is open in the new one.
+            self._send(sql="ROLLBACK")
+        except Exception as e:
+            if not any(text in str(e) for text in _ALREADY_ROLLED_BACK):
+                raise
+
+    def close(self) -> None:
+        self._connection.close()    # ends the session, which rolls back what is open
 
 
 class HardchargerTarget:
@@ -89,7 +222,8 @@ class HardchargerTarget:
         if self.config.statement_timeout_seconds and not any(name in options for name in QUERY_TIMEOUT_OPTION):
             # hardcharger.query_timeout on every session this database opens (clones included)
             db_kwargs[QUERY_TIMEOUT_OPTION[0]] = str(self.config.statement_timeout_seconds)
-        return hardcharger_connect(config=self.config, autocommit=False, db_kwargs=db_kwargs)
+        return LazyTransactionConnection(
+            connection=hardcharger_connect(config=self.config, autocommit=True, db_kwargs=db_kwargs))
 
     @staticmethod
     def _use_catalog(conn, catalog: str) -> None:
@@ -102,8 +236,7 @@ class HardchargerTarget:
         conn = self._open()
         try:
             if self.catalog:
-                # Checked first: the server's refusal of an unknown catalog option inside the connection's open
-                # transaction names only the aborted transaction, not the catalog.
+                # Checked first, for an error that says what to do about it.
                 found = self.query(conn=conn, sql="SELECT count(*) FROM duckdb_databases() "
                                                   "WHERE lower(database_name) = lower(?)", parameters=[self.catalog])
                 conn.commit()
@@ -128,6 +261,10 @@ class HardchargerTarget:
             clone.close()  # an open clone keeps its database (shared with conn) from closing
             raise
         return clone
+
+    def keep_alive(self, conn, on_failure=None) -> SessionKeeper:
+        """Open conn's transaction and keep its session in use until the `with` block ends (see SessionKeeper)."""
+        return keep_session(config=self.config, session_id=conn.begin(), on_failure=on_failure)
 
     # ---- SQL helpers ----------------------------------------------------------------------
 
