@@ -798,7 +798,8 @@ target:
 - **Idle sessions.** A server with a `session_idle_timeout` ends sessions that send nothing for that long. A run
   survives it: its connections hold a transaction only while there is work in it, so a session ended in between is
   replaced, and a load that waits for a slow source reads its session every 15 seconds to keep it (so set the timeout
-  to a minute or more). When the run's process dies, its sessions end after the timeout like any other.
+  to a minute or more). A Hardcharger source read with `consistency: serializable` is kept the same way for the whole
+  run. When the run's process dies, its sessions end after the timeout like any other.
 - **Loads.** Each table's rows go up as `ingest_parts` parts at once, each over its own connection
   (Chargewire partitioned ingest), into the run's target transaction like any other statement: readers
   keep the previous copy until it commits, and a failed or interrupted load rolls back, parts and all.

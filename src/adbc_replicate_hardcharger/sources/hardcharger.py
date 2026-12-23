@@ -7,7 +7,10 @@ default); rows are written to the target as they come, in no particular order.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 from ..config import HardchargerSource as HardchargerConfig
+from ..keepalive import SESSION_ID_OPTION, keep_session
 from .duckdb import DuckDBSource
 
 
@@ -32,6 +35,14 @@ class HardchargerSource(DuckDBSource):
         # adbc_clone() would turn autocommit off, leaving a worker's first snapshot open for the whole
         # run. (Parallel workers only exist without serializable, and snapshot isn't offered.)
         return self.connect()
+
+    def keep_alive(self, conn, on_failure=None):
+        # Only the one transaction of serializable has to stay. Without it nothing is open between two reads, and the
+        # driver replaces a session that ended.
+        if self.config.consistency != "serializable":
+            return nullcontext()
+        return keep_session(config=self.config, on_failure=on_failure,
+                            session_id=conn.adbc_connection.get_option(key=SESSION_ID_OPTION))
 
     def error_hint(self, error: str) -> str | None:
         if "cannot send the HUGEINT value" in error or "cannot send the UHUGEINT value" in error:

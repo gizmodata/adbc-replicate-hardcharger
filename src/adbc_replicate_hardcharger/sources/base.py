@@ -9,6 +9,7 @@ Each plugin answers those questions and nothing else.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 
 import pyarrow as pa
@@ -66,6 +67,10 @@ class Source(ABC):
 
     def begin_serializable(self, conn) -> None:
         raise NotImplementedError(f"consistency 'serializable' isn't supported for {self.config.type}")
+
+    def keep_alive(self, conn, on_failure=None) -> AbstractContextManager:
+        """Keep conn's session while the run is busy on the target, where the source's server would end it."""
+        return nullcontext()
 
     def begin_snapshot(self, conn) -> Snapshot:
         raise NotImplementedError(f"consistency 'snapshot' isn't supported for {self.config.type}")

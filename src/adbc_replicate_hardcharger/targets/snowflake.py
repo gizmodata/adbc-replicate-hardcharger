@@ -130,7 +130,7 @@ class SnowflakeTarget:
     def worker_connection(self, conn):
         return self.connect()
 
-    def keep_alive(self, conn):
+    def keep_alive(self, conn, on_failure=None):
         return nullcontext()    # Snowflake ends a session after hours without a statement, not minutes
 
     def state_store(self, conn, db_schema: str, replication: str | None = None,

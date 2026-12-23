@@ -8,7 +8,6 @@ parts and all (checked by the integration tests).
 
 from __future__ import annotations
 
-import threading
 import time
 from contextlib import nullcontext, suppress
 
@@ -16,6 +15,7 @@ import pyarrow as pa
 
 from ..arrowutil import transform
 from ..config import HardchargerTarget as HardchargerConfig
+from ..keepalive import SESSION_ID_OPTION, SessionKeeper, keep_session
 from ..sources.base import quote_ident
 from ..state import StateStore
 from .base import DuplicateKeyError
@@ -46,10 +46,9 @@ STATEMENT_RETRIES = 3
 # What a ROLLBACK is answered when the server rolled the transaction back before it.
 _ALREADY_ROLLED_BACK = ("no transaction is active", "the server no longer has session")
 
-# How often a load that is waiting for its source reads its session. Well under any sensible session_idle_timeout.
-KEEP_ALIVE_SECONDS = 15.0
-SESSION_ID_OPTION = "hardcharger.session.id"
-SESSION_TRANSACTION_OPTION = "hardcharger.session.transaction"     # reading it is one small request
+# Why a BEGIN is refused although nothing of ours is open: the driver can't tell whether the session that ended had a
+# transaction (a new connection it never ran a statement on), or an earlier ROLLBACK never reached the server.
+_NOTHING_WAS_OPEN = ("the server no longer has session", "cannot start a transaction within a transaction")
 
 # Every name adbc-driver-hardcharger takes for an option this target sets by default: the ADBC style-guide
 # name (2.7.0 on) first, then the older ones, which still work with a deprecation warning. A user who sets
@@ -73,6 +72,33 @@ class TransactionLostError(Exception):
     """The server ended the session a transaction was open in, so the transaction was rolled back."""
 
 
+class TransactionCursor:
+    """The driver's cursor. Each statement joins the connection's transaction, or is refused when that was lost: also
+    one that follows, on the same cursor, the statement that found the session gone."""
+
+    def __init__(self, connection: LazyTransactionConnection, cursor) -> None:
+        self._connection = connection
+        self._cursor = cursor
+
+    def __getattr__(self, name: str):
+        return getattr(self._cursor, name)
+
+    def __enter__(self) -> TransactionCursor:
+        self._cursor.__enter__()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._cursor.__exit__(*exc)
+
+    def execute(self, *args, **kwargs):
+        self._connection.join_transaction()
+        return self._cursor.execute(*args, **kwargs)
+
+    def adbc_ingest(self, *args, **kwargs):
+        self._connection.join_transaction()
+        return self._cursor.adbc_ingest(*args, **kwargs)
+
+
 class LazyTransactionConnection:
     """The driver's connection with a transaction open only while there is work in it.
 
@@ -81,7 +107,7 @@ class LazyTransactionConnection:
     the driver then rightly refuses to carry on, since a transaction was lost. The run's main connection sends
     nothing while a table copies, so one long copy failed the run when it came to record the table.
 
-    Here the driver's connection stays in autocommit. The first cursor after a commit or rollback sends BEGIN, and
+    Here the driver's connection stays in autocommit. The first statement after a commit or rollback sends BEGIN, and
     commit() and rollback() end it, so between units of work nothing is open and nothing can be lost: when the
     server ended the session in between, the driver opens another with the same catalog and settings and sends the
     BEGIN there. A session lost inside a transaction stays an error, and never lets the rest of that transaction
@@ -129,17 +155,21 @@ class LazyTransactionConnection:
         if self._transaction_session is None:
             try:
                 self._send(sql="BEGIN")
-            except BaseException:
+            except BaseException as e:
                 with suppress(Exception):
                     self._send(sql="ROLLBACK")      # in case it did run and only its answer was lost
-                raise
+                if not any(text in str(e) for text in _NOTHING_WAS_OPEN):
+                    raise
+                self._send(sql="BEGIN")             # once more: no work of ours can have been lost
             self._transaction_session = self._session_id()
         return self._transaction_session
 
-    def cursor(self, **kwargs):
+    def join_transaction(self) -> None:
         self.begin()
         self._check_session()
-        return self._connection.cursor(**kwargs)
+
+    def cursor(self, **kwargs) -> TransactionCursor:
+        return TransactionCursor(connection=self, cursor=self._connection.cursor(**kwargs))
 
     def commit(self) -> None:
         if self._transaction_session is not None:
@@ -161,46 +191,6 @@ class LazyTransactionConnection:
 
     def close(self) -> None:
         self._connection.close()    # ends the session, which rolls back what is open
-
-
-class SessionKeeper:
-    """Keeps a load's session from counting as idle while its transaction waits for the source.
-
-    A load can go long without sending anything: before a query's first rows, while rows too few to fill a request
-    trickle in, or between a merge's two reads. The transaction is real work there, so a lost session can't be
-    replaced; it has to stay. This thread reads the session every KEEP_ALIVE_SECONDS until the load is over, and
-    stops with the process, so the session of a run that died still ends after the timeout.
-
-    It does so over a connection of its own, attached to the session. The driver never replaces an attached session,
-    while a read on the load's own connection could be the request that finds the session gone and gets it replaced
-    unnoticed by the load. The connection opens at the first read, so a quick load never signs in twice."""
-
-    def __init__(self, attach) -> None:
-        self._attach = attach       # opens the attached connection
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, name="keep-session", daemon=True)
-
-    def __enter__(self) -> SessionKeeper:
-        self._thread.start()
-        return self
-
-    def __exit__(self, *exc) -> None:
-        self._stop.set()
-        # Bounded: a read that hangs must not hold up the load (the thread is a daemon and closes after itself).
-        self._thread.join(timeout=5)
-
-    def _run(self) -> None:
-        conn = None
-        try:
-            while not self._stop.wait(timeout=KEEP_ALIVE_SECONDS):
-                # A failure is the load's to report, if it is one: when the session is gone, its next request says so.
-                with suppress(Exception):
-                    conn = conn or self._attach()
-                    conn.adbc_connection.get_option(key=SESSION_TRANSACTION_OPTION)
-        finally:
-            if conn is not None:
-                with suppress(Exception):
-                    conn.close()        # leaves the session it was attached to
 
 
 class HardchargerTarget:
@@ -272,18 +262,9 @@ class HardchargerTarget:
             raise
         return clone
 
-    def keep_alive(self, conn) -> SessionKeeper:
+    def keep_alive(self, conn, on_failure=None) -> SessionKeeper:
         """Open conn's transaction and keep its session in use until the `with` block ends (see SessionKeeper)."""
-        from ..sources.hardcharger import hardcharger_connect
-
-        session_id = conn.begin()
-        # Attaching applies session options (settings, tags) to the session again: leave out every option that isn't
-        # about reaching the server or signing in.
-        about_the_session = (".setting.", ".global_setting.", "_tag", ".ingest.", ".query.")
-        options = {name: value for name, value in self.config.options.items()
-                   if not any(part in name for part in about_the_session)}
-        config = self.config.model_copy(update={"options": options})
-        return SessionKeeper(attach=lambda: hardcharger_connect(config=config, autocommit=True, session_id=session_id))
+        return keep_session(config=self.config, session_id=conn.begin(), on_failure=on_failure)
 
     # ---- SQL helpers ----------------------------------------------------------------------
 

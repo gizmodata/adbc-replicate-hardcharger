@@ -11,9 +11,20 @@ from __future__ import annotations
 import time
 
 import pytest
-from conftest import execute, idle_connect, idle_target, make_config, postgres_source, query, run
+from conftest import (
+    execute,
+    hardcharger_source,
+    hardcharger_target,
+    idle_connect,
+    idle_target,
+    make_config,
+    postgres_source,
+    query,
+    run,
+)
 
-from adbc_replicate_hardcharger.engine import EXIT_OK
+from adbc_replicate_hardcharger import keepalive
+from adbc_replicate_hardcharger.engine import EXIT_OK, Replicator
 from adbc_replicate_hardcharger.sources.duckdb import DuckDBSource, duckdb_connect
 from adbc_replicate_hardcharger.state import StateStore
 from adbc_replicate_hardcharger.targets import hardcharger as target_module
@@ -30,7 +41,7 @@ PLAIN = {"strategy": "expression", "sql": "{column}"}
 @pytest.fixture(autouse=True)
 def keep_alive_within_the_timeout(monkeypatch):
     """The default (15 s) suits real timeouts, which are minutes."""
-    monkeypatch.setattr(target_module, "KEEP_ALIVE_SECONDS", 2.0, raising=False)
+    monkeypatch.setattr(keepalive, "KEEP_ALIVE_SECONDS", 2.0)
 
 
 @pytest.fixture
@@ -144,6 +155,119 @@ def test_a_merge_waits_for_a_slow_source(tmp_path, monkeypatch, prefix):
         assert query(conn=conn, sql=f'SELECT id, name FROM "{prefix}".t ORDER BY id') == [(0, "old"), (1, "new")]
     finally:
         conn.close()
+
+
+@pytest.fixture
+def duckdb_file(tmp_path):
+    """A source file: `one` and `two` (3 rows each), and a view on a schema that isn't copied."""
+    path = str(tmp_path / "source.duckdb")
+    source = duckdb_connect(path=path)
+    execute(conn=source, statements=[
+        "CREATE TABLE one AS SELECT range::INTEGER AS id FROM range(3)", "CREATE TABLE two AS SELECT * FROM one",
+        "CREATE SCHEMA staging", "CREATE TABLE staging.raw AS SELECT * FROM one",
+        "CREATE VIEW v_raw AS SELECT * FROM staging.raw"])
+    source.commit()
+    source.close()
+    return path
+
+
+def file_config(prefix: str, path: str, tables: list, view_names: list | None = None, **extra):
+    return make_config(prefix=prefix, source={"type": "duckdb", "path": path}, target=idle_target(),
+                       objects=[{"db_schemas": ["main"], "tables": tables, "views": view_names or [],
+                                 "target_db_schema": prefix}], **extra)
+
+
+def test_parallel_workers_that_wait_before_their_first_statement(duckdb_file, prefix, monkeypatch):
+    """The default refresh mode reads a fingerprint of each table before it sends the target anything: the worker's
+    session, just opened, is idle until then."""
+    original, waits = Replicator._fingerprint, []
+
+    def slow_fingerprint(self, *args, **kwargs):
+        waits.append(time.sleep(IDLE_SECONDS))
+        return original(self, *args, **kwargs)
+    monkeypatch.setattr(Replicator, "_fingerprint", slow_fingerprint)
+    config = file_config(prefix=prefix, path=duckdb_file, tables=["one", "two"], parallelism=2)
+    assert config.refresh.mode == "changed"
+    summary, log = run(config=config)
+    assert summary.exit_code == EXIT_OK and len(waits) == 2, log
+    conn = idle_connect()
+    try:
+        assert query(conn=conn, sql=f'SELECT (SELECT count(*) FROM "{prefix}".one), (SELECT count(*) FROM "{prefix}".two)') \
+            == [(3, 3)]
+    finally:
+        conn.close()
+
+
+def test_a_view_that_is_materialized_waits_for_a_slow_source(duckdb_file, prefix, monkeypatch):
+    """Its rows are copied on the main connection, after the workers have gone."""
+    waits = []
+    monkeypatch.setattr(DuckDBSource, "prepare_cursor",
+                        lambda self, cursor: waits.append(time.sleep(IDLE_SECONDS)))
+    summary, log = run(config=file_config(prefix=prefix, path=duckdb_file, tables=[], view_names=["v_raw"],
+                                          views={"on_failure": "materialize"}, refresh={"mode": "full"}))
+    assert summary.exit_code == EXIT_OK and len(waits) == 1, log
+    conn = idle_connect()
+    try:
+        assert query(conn=conn, sql=f'SELECT count(*) FROM "{prefix}".v_raw') == [(3,)]
+    finally:
+        conn.close()
+
+
+def test_a_retry_after_a_rollback_that_never_reached_the_server(duckdb_file, prefix, monkeypatch):
+    """The network fails during a load and takes the rollback with it: the server still has the transaction."""
+    reset, load, failed = "read: connection reset by peer", Replicator._load, []
+    send, lost = target_module.LazyTransactionConnection._send, []
+
+    def failing_load(self, *args, **kwargs):
+        rows = load(self, *args, **kwargs)
+        if not failed:
+            failed.append(rows)
+            raise RuntimeError(reset)
+        return rows
+
+    def lossy_send(self, sql):
+        if sql == "ROLLBACK" and failed and not lost:
+            lost.append(sql)
+            raise RuntimeError(reset)
+        send(self, sql=sql)
+    monkeypatch.setattr(Replicator, "_load", failing_load)
+    monkeypatch.setattr(target_module.LazyTransactionConnection, "_send", lossy_send)
+    summary, log = run(config=file_config(prefix=prefix, path=duckdb_file, tables=["one"], refresh={"mode": "full"},
+                                          ingest={"retry_wait_seconds": 0}))
+    assert summary.exit_code == EXIT_OK and failed == [3] and lost, log
+    conn = idle_connect()
+    try:
+        assert query(conn=conn, sql=f'SELECT count(*) FROM "{prefix}".one') == [(3,)]
+    finally:
+        conn.close()
+
+
+def test_a_source_read_in_one_transaction_waits_for_a_busy_target(prefix, monkeypatch):
+    """consistency: serializable on a server that ends idle sessions. Nothing is read while the target works, and the
+    second table must still come from the first one's snapshot."""
+    source = idle_connect()
+    ingest = target_module.HardchargerTarget.ingest
+
+    def busy_ingest(self, conn, db_schema, table, reader, track=None):
+        rows = ingest(self, conn=conn, db_schema=db_schema, table=table, reader=reader, track=track)
+        if table == "one":
+            execute(conn=source, statements=[f'INSERT INTO "{prefix}".two VALUES (99)'])    # after the snapshot
+            for _ in range(IDLE_SECONDS):
+                self.query(conn=conn, sql="SELECT 1")
+                time.sleep(1)
+        return rows
+    monkeypatch.setattr(target_module.HardchargerTarget, "ingest", busy_ingest)
+    try:
+        execute(conn=source, statements=[f'CREATE SCHEMA "{prefix}"'] + [
+            f'CREATE TABLE "{prefix}".{name} AS SELECT range::INTEGER AS id FROM range(3)' for name in ("one", "two")])
+        summary, log = run(config=make_config(
+            prefix=prefix, target=hardcharger_target(), refresh={"mode": "full"}, parallelism=1,
+            source={**hardcharger_source(), "uri": idle_target()["uri"], "consistency": "serializable"},
+            objects=[{"db_schemas": [prefix], "target_db_schema": f"{prefix}_copy"}]))
+        assert summary.exit_code == EXIT_OK and "2 copied (6 rows)" in log, log
+        assert query(conn=source, sql=f'SELECT count(*) FROM "{prefix}".two') == [(4,)]
+    finally:
+        source.close()
 
 
 def test_work_lost_with_its_session_is_an_error_and_never_committed(prefix):

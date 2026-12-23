@@ -149,7 +149,7 @@ def test_state_of_another_source_forces_a_whole_copy():
 
     replicator.source = _Source()
     replicator._copy = lambda task, sconn, tconn, exists_as_view: 7
-    replicator.target.keep_alive = lambda conn: nullcontext()      # there is no connection here
+    replicator.target.keep_alive = lambda **_: nullcontext()      # there is no connection here
     task = _task(catalog="other_db")
     previous = {"column_signature": replicator.signature(task=task), "change_marker": "marker", "fingerprint": None,
                 "row_count": 7, "change_token": None}
